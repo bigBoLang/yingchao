@@ -16,6 +16,7 @@ import type {
   CloudType,
   QuarkFile,
   Resource,
+  ResourceChannelStat,
   SearchResponse,
   Subject,
   SubjectBundle,
@@ -63,6 +64,28 @@ function resourceRank(resource: Resource): number {
   return qualityScore(text) * 10 + subtitleScore(text);
 }
 
+// 从资源里聚合「网盘类型 + 渠道」的有效资源数；失效/未检测的不计入。
+function statsFromResources(resources: Resource[]): ResourceChannelStat[] {
+  const map = new Map<string, ResourceChannelStat>();
+  for (const resource of resources) {
+    if (resource.status !== 'valid') continue;
+    const channelId = resource.channelId || resource.channelName || 'unknown';
+    const key = `${resource.cloudType}::${channelId}`;
+    const current = map.get(key);
+    if (current) {
+      current.count += 1;
+      continue;
+    }
+    map.set(key, {
+      cloudType: resource.cloudType,
+      channelId,
+      channelName: resource.channelName || channelId,
+      count: 1,
+    });
+  }
+  return [...map.values()];
+}
+
 export function ResourcePanel({
   subject,
   initialResources,
@@ -86,6 +109,9 @@ export function ResourcePanel({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [channelResults, setChannelResults] = useState<ChannelSearchResult[]>([]);
+  const [channelStats, setChannelStats] = useState<ResourceChannelStat[]>(() =>
+    statsFromResources(initialResources),
+  );
   const [lastSearchedAt, setLastSearchedAt] = useState(initialSearchState.lastSearchedAt);
   const [expanded, setExpanded] = useState(false);
   const autoStarted = useRef(false);
@@ -121,6 +147,11 @@ export function ResourcePanel({
       });
       setResources(result.resources);
       setChannelResults(result.channels);
+      setChannelStats(
+        result.channelStats && result.channelStats.length > 0
+          ? result.channelStats
+          : statsFromResources(result.resources),
+      );
       setLastSearchedAt(result.searchedAt);
       const errors = result.channels.filter((channel) => channel.error);
       if (errors.length) {
@@ -179,6 +210,37 @@ export function ResourcePanel({
   const channelErrors = channelResults.filter((channel) => channel.error);
   const activeChannels = initialChannels.filter((channel) => channel.enabled);
 
+  // 按网盘类型分组，每组下横排展示各渠道的有效资源数。
+  const cloudStats = useMemo(() => {
+    const map = new Map<
+      CloudType,
+      { cloudType: CloudType; total: number; channels: ResourceChannelStat[] }
+    >();
+    for (const stat of channelStats) {
+      const entry =
+        map.get(stat.cloudType) || { cloudType: stat.cloudType, total: 0, channels: [] };
+      entry.total += stat.count;
+      entry.channels.push(stat);
+      map.set(stat.cloudType, entry);
+    }
+    for (const entry of map.values()) entry.channels.sort((a, b) => b.count - a.count);
+    return [...map.values()].sort((a, b) => b.total - a.total);
+  }, [channelStats]);
+
+  const cloudTotals = useMemo(() => {
+    const totals = new Map<CloudType, number>();
+    for (const group of cloudStats) totals.set(group.cloudType, group.total);
+    return totals;
+  }, [cloudStats]);
+
+  const totalValidCount = useMemo(
+    () => [...cloudTotals.values()].reduce((sum, count) => sum + count, 0),
+    [cloudTotals],
+  );
+
+  const countForFilter = (value: CloudType | 'all') =>
+    value === 'all' ? totalValidCount : cloudTotals.get(value) || 0;
+
   return (
     <section className="resource-panel" id="resources">
       <div className="resource-panel-head">
@@ -220,6 +282,9 @@ export function ResourcePanel({
               onClick={() => setCloud(item.value)}
             >
               {item.label}
+              {countForFilter(item.value) > 0 ? (
+                <span className="chip-count">{countForFilter(item.value)}</span>
+              ) : null}
             </button>
           ))}
         </div>
@@ -228,6 +293,38 @@ export function ResourcePanel({
           自动检测夸克 / 移动云盘分享有效性
         </span>
       </div>
+
+      {cloudStats.length > 0 ? (
+        <div className="source-stats">
+          <div className="source-stats-head">
+            <span>
+              有效资源来源
+              <em>{totalValidCount}</em>
+            </span>
+            <span className="source-stats-hint">按网盘类型分组，横排展示各渠道有效资源数</span>
+          </div>
+          {cloudStats.map((group) => (
+            <div className="source-stats-row" key={group.cloudType}>
+              <span className="source-stats-cloud">
+                {CLOUD_LABELS[group.cloudType] || group.cloudType}
+                <b>{group.total}</b>
+              </span>
+              <div className="source-stats-channels">
+                {group.channels.map((item) => (
+                  <span
+                    className="source-stats-chip"
+                    key={`${group.cloudType}-${item.channelId}`}
+                    title={`${item.channelName} · ${item.count} 条有效资源`}
+                  >
+                    {item.channelName}
+                    <b>{item.count}</b>
+                  </span>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
 
       {channelErrors.length > 0 ? (
         <details className="channel-warnings">

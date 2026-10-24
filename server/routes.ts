@@ -76,7 +76,10 @@ import {
   startQuarkTvLogin,
 } from './quark-tv.js';
 import { getQuarkNetworkMode, mediaFetch, quarkFetch } from './direct-fetch.js';
+import { CLOUD_CAPABILITIES, PLAYABLE_WITHOUT_LOGIN } from './playable.js';
 import { runJob } from './scheduler.js';
+import { registerTvboxRoutes } from './tvbox.js';
+import { registerCatvodRoutes } from './catvod.js';
 
 // 可被选为「默认播放器」的取值；browser 表示留在页面内播放。
 const DEFAULT_PLAYERS = [
@@ -261,7 +264,7 @@ function isHlsUrl(url: string): boolean {
   }
 }
 
-function proxifyHlsUri(uri: string, baseUrl: string, referer: string): string {
+function proxifyHlsUri(uri: string, baseUrl: string, referer: string, externalBase: string): string {
   const value = uri.trim();
   if (!value || /^(data|blob|skd|file):/i.test(value)) return uri;
   let absolute: URL;
@@ -271,10 +274,17 @@ function proxifyHlsUri(uri: string, baseUrl: string, referer: string): string {
     return uri;
   }
   if (!/^https?:$/i.test(absolute.protocol)) return uri;
-  return signShortPlayUrl(absolute.toString(), referer);
+  const proxied = signShortPlayUrl(absolute.toString(), referer);
+  // 用绝对地址重写分片：Web 端和 TVBox 的播放器都不需要自己拼 host。
+  return proxied.startsWith('/') ? `${externalBase}${proxied}` : proxied;
 }
 
-function rewriteHlsPlaylist(playlist: string, playlistUrl: string, referer: string): string {
+function rewriteHlsPlaylist(
+  playlist: string,
+  playlistUrl: string,
+  referer: string,
+  externalBase: string,
+): string {
   return playlist
     .split(/\r?\n/)
     .map((line) => {
@@ -282,10 +292,10 @@ function rewriteHlsPlaylist(playlist: string, playlistUrl: string, referer: stri
       if (line.startsWith('#')) {
         // EXT-X-KEY / EXT-X-MAP / EXT-X-MEDIA 等标签里的 URI 也要走本机代理。
         return line.replace(/URI="([^"]+)"/g, (_match, uri: string) => {
-          return `URI="${proxifyHlsUri(uri, playlistUrl, referer)}"`;
+          return `URI="${proxifyHlsUri(uri, playlistUrl, referer, externalBase)}"`;
         });
       }
-      return proxifyHlsUri(line, playlistUrl, referer);
+      return proxifyHlsUri(line, playlistUrl, referer, externalBase);
     })
     .join('\n');
 }
@@ -951,6 +961,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       },
       playBaseUrl,
       playProxyMode,
+      // 各网盘的播放能力：direct 免登录播放、login 需登录、none 暂不支持。
+      cloudCapabilities: CLOUD_CAPABILITIES,
+      playableWithoutLogin: PLAYABLE_WITHOUT_LOGIN,
       // 局域网直连地址：在家用这个地址打开，播放不经过 Cloudflare。
       lanUrls: lanUrls(),
       sameNetwork: await isSameNetwork(request),
@@ -1040,16 +1053,34 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const range = request.headers.range;
       if (range) headers.Range = range;
 
+      // 播放请求诊断：记录来源、请求方式与上游主机，便于排查播放失败。
+      const playUa = String(request.headers['user-agent'] || '');
+      console.log(
+        `[play] ${request.method} ${host}${range ? ` range=${range}` : ''} ua=${playUa}`,
+      );
+
       // 记下这次播放的元信息，流结束时把平均/峰值速度落库。
       const traffic = playTrafficEntry(token);
       traffic.host = host;
       traffic.meta = target.meta;
       traffic.line = /video-play-hp/i.test(host) ? 'transcode' : 'original';
-      reply.raw.on('close', () => saveTrafficSample(token));
+      reply.raw.on('close', () => {
+        saveTrafficSample(token);
+        console.log(
+          `[play] 结束 ${host} bytes=${playTrafficEntry(token).bytes} saved=${playTrafficEntry(token).saved}${target.single ? ' single=1' : ''}`,
+        );
+      });
+
+      // 外部播放器（ExoPlayer/IJK/VLC 等）对分片并发流的兼容性不如浏览器，
+      // 统一走单连接渐进式转发，避免起播失败；浏览器仍走多连接并发加速。
+      // TVBox 生成的播放地址（token 带 single 标记）也一律单流。
+      const isExternalPlayer =
+        target.single === true ||
+        /exoplayer|ijkplayer|danmaku|mxplayer|nplayer|infuse|potplayer|vlc|mpv/i.test(playUa);
 
       // 夸克直链单连接带宽有限。对非 HLS 的视频流拆成多段并发拉取，
       // 让有会员的账号真正跑满多连接带宽；失败时自动回退到单流。
-      if (isQuark && request.method !== 'HEAD' && !isHlsUrl(target.url)) {
+      if (isQuark && request.method !== 'HEAD' && !isHlsUrl(target.url) && !isExternalPlayer) {
         const abortParallel = new AbortController();
         reply.raw.on('close', () => abortParallel.abort());
         // 线路由 token 里的 c 决定：8MB 大分片从 4 路起步（在飞数据量大，
@@ -1102,10 +1133,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           const text = await upstream.text();
           if (text.trimStart().startsWith('#EXTM3U')) {
             // HLS 分片、密钥和子播放列表都换成短期本机代理地址，浏览器只和影巢通信。
+            const protocol = String(request.headers['x-forwarded-proto'] || 'http');
+            const externalBase = `${protocol}://${request.headers.host || ''}`;
             return reply
               .header('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8')
               .header('Cache-Control', 'no-store')
-              .send(rewriteHlsPlaylist(text, target.url, target.referer));
+              .send(rewriteHlsPlaylist(text, target.url, target.referer, externalBase));
           }
           return reply
             .header('Content-Type', contentType || 'text/plain; charset=utf-8')
@@ -1136,6 +1169,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           countPlayBytes(Readable.fromWeb(upstream.body as never), token),
         );
       } catch (error) {
+        console.error(`[play] 上游拉流失败 ${host}：`, error);
         reply.code(502);
         return `上游拉流失败：${errorMessage(error)}`;
       }
@@ -1174,6 +1208,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     items: listCollections(),
     defs: COLLECTIONS,
   }));
+
+  await registerTvboxRoutes(app);
+  await registerCatvodRoutes(app);
 }
 
 export async function registerStatic(app: FastifyInstance): Promise<void> {

@@ -129,14 +129,35 @@ export interface ChannelSearchResult {
   links: unknown[];
   error?: string;
   ms: number;
+  linkCount?: number;
+}
+
+export type PlaybackMode = 'direct' | 'login' | 'none';
+
+export interface CloudCapability {
+  cloudType: CloudType;
+  label: string;
+  mode: PlaybackMode;
+  playable: boolean;
+  requiresLogin: boolean;
+  note: string;
 }
 
 export interface SearchResponse {
   query: string;
   resources: Resource[];
   channels: ChannelSearchResult[];
+  /** 按网盘类型 + 渠道统计的有效资源数（只含 valid）。 */
+  channelStats: ResourceChannelStat[];
   cached: boolean;
   searchedAt: number;
+}
+
+export interface ResourceChannelStat {
+  cloudType: CloudType;
+  channelId: string;
+  channelName: string;
+  count: number;
 }
 
 export interface SubjectBundle {

@@ -4,7 +4,14 @@ import { config } from './config.js';
 
 // 播放链接要交给 IINA / VLC / <video> 直接访问，图片代理要能被 <img> 引用，
 // 它们无法携带登录信息，因此放在免登录白名单里（各自有 token 或域名白名单保护）。
-const PUBLIC_PATHS = ['/api/health', '/api/play/', '/api/play-stats/', '/api/image'];
+// TVBox 播放器无法输入 HTTP Basic 凭证，接口本身只读、且播放地址均经本机签名代理，故同样免登录。
+const PUBLIC_PATHS = [
+  '/api/health',
+  '/api/play/',
+  '/api/play-stats/',
+  '/api/image',
+  '/tvbox/',
+];
 
 function safeEqual(a: string, b: string): boolean {
   const left = Buffer.from(a);

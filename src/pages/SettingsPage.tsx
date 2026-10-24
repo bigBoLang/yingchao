@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   ChevronRight,
+  Copy,
   Database,
   ExternalLink,
   HardDrive,
@@ -21,6 +22,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Tv,
   XCircle,
   Zap,
 } from 'lucide-react';
@@ -28,6 +30,7 @@ import type {
   AdminOverview,
   Channel,
   ChannelType,
+  CloudCapability,
   Job,
   QuarkSpaceResponse,
   RuntimeSettings,
@@ -52,6 +55,34 @@ const CHANNEL_TYPE_LABELS: Record<ChannelType, string> = {
   yunso: '小云搜索',
   panws: '盘万搜',
 };
+
+// /api/config 还没返回时的兜底：只列影巢确实能直接播放的网盘。
+const FALLBACK_CAPABILITIES: CloudCapability[] = [
+  {
+    cloudType: 'mobile',
+    label: '移动云盘',
+    mode: 'direct',
+    playable: true,
+    requiresLogin: false,
+    note: '公开分享可直接播放',
+  },
+  {
+    cloudType: 'quark',
+    label: '夸克网盘',
+    mode: 'login',
+    playable: true,
+    requiresLogin: true,
+    note: '需先配置夸克 Cookie 或扫码登录',
+  },
+  {
+    cloudType: 'other',
+    label: '视频直链',
+    mode: 'direct',
+    playable: true,
+    requiresLogin: false,
+    note: 'mp4 / m3u8 直链直接播放',
+  },
+];
 
 const TABS: Array<{ id: Tab; label: string; icon: React.ReactNode }> = [
   { id: 'channels', label: '渠道管理', icon: <Server size={16} /> },
@@ -90,7 +121,14 @@ export function SettingsPage() {
     sameNetwork: boolean;
     autoLanRedirect: boolean;
     playProxyMode: string;
+    cloudCapabilities?: CloudCapability[];
   }>(() => api('/api/config'), []);
+
+  const cloudCapabilities = appConfig.data?.cloudCapabilities || FALLBACK_CAPABILITIES;
+  const capabilityByType = new Map<string, CloudCapability>(
+    cloudCapabilities.map((item) => [item.cloudType as string, item]),
+  );
+  const playableCapabilities = cloudCapabilities.filter((item) => item.playable);
 
   useEffect(() => {
     if (settings.data?.runtime) setRuntime(settings.data.runtime);
@@ -319,6 +357,15 @@ export function SettingsPage() {
     }
   };
 
+  const copyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.push(`${label}已复制`, 'success');
+    } catch {
+      toast.push('复制失败，请手动选中复制', 'error');
+    }
+  };
+
   const lanUrl = appConfig.data?.lanUrls?.[0] || '';
   let onLan = false;
   try {
@@ -382,6 +429,24 @@ export function SettingsPage() {
             </button>
           </div>
 
+          <div className="playable-legend">
+            <span className="playable-legend-title">
+              <Play size={13} />
+              可播放网盘
+            </span>
+            {playableCapabilities.map((cap) => (
+              <span
+                key={cap.cloudType}
+                className={`playable-badge ${cap.requiresLogin ? 'login' : 'direct'}`}
+                title={cap.note}
+              >
+                {cap.label}
+                <em>{cap.requiresLogin ? '需登录' : '免登录'}</em>
+              </span>
+            ))}
+            <span className="playable-legend-hint">其余网盘暂不支持站内播放，可复制链接到 App 打开。</span>
+          </div>
+
           <div className="channel-list">
             {(channelsApi.data?.items || []).map((channel) => (
               <article key={channel.id} className={`channel-card ${channel.enabled ? '' : 'disabled'}`}>
@@ -412,6 +477,31 @@ export function SettingsPage() {
                         </span>
                       ) : null}
                     </div>
+                    {(() => {
+                      const configured = Array.isArray(channel.config?.playableCloudTypes)
+                        ? (channel.config.playableCloudTypes as string[])
+                        : [];
+                      const caps = configured
+                        .map((type) => capabilityByType.get(type))
+                        .filter((cap): cap is CloudCapability => Boolean(cap?.playable));
+                      if (!caps.length) return null;
+                      return (
+                        <div className="channel-playable">
+                          <Play size={12} />
+                          <span className="channel-playable-label">可播放</span>
+                          {caps.map((cap) => (
+                            <span
+                              key={cap.cloudType}
+                              className={`playable-badge ${cap.requiresLogin ? 'login' : 'direct'}`}
+                              title={cap.note}
+                            >
+                              {cap.label}
+                              <em>{cap.requiresLogin ? '需登录' : '免登录'}</em>
+                            </span>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
                 <div className="channel-card-actions">
@@ -922,6 +1012,45 @@ export function SettingsPage() {
                   ? '从公网域名访问、且客户端与服务器在同一家庭网络时，会自动跳转到局域网地址，播放不再经过 Cloudflare。'
                   : '自动跳转已关闭（AUTO_LAN_REDIRECT=false）。'}
               远程访问（手机流量、公司网络）仍会经过隧道，速度受家庭上传带宽限制。
+            </p>
+          </div>
+
+          <div className="settings-card">
+            <div className="settings-card-head">
+              <div>
+                <h3>TVBox 电视端接入</h3>
+                <p>在电视盒子的 TVBox / 影视TV 等客户端填入下方配置地址，即可用本机的豆瓣榜单和网盘资源。</p>
+              </div>
+              <span className="status-pill ok">
+                <Tv size={14} />
+                TVBox 协议
+              </span>
+            </div>
+            <div className="cookie-row">
+              <code>{window.location.origin}/tvbox/config</code>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => copyText(`${window.location.origin}/tvbox/config`, 'TVBox 配置地址')}
+              >
+                <Copy size={15} />
+                复制配置地址
+              </button>
+            </div>
+            <div className="cookie-row">
+              <code>{window.location.origin}/tvbox/vod</code>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => copyText(`${window.location.origin}/tvbox/vod`, 'TVBox 数据接口')}
+              >
+                <Copy size={15} />
+                复制数据接口
+              </button>
+            </div>
+            <p className="form-note">
+              支持分类浏览（正在热映、Top250、热门剧集等）、搜索与详情播放。夸克资源会自动「转存 → 直链 → 本机代理」，
+              移动云盘自动解析 HLS。播放流量会经过影巢所在机器，建议电视端与影巢在同一局域网，或部署在可直连的机器上。
             </p>
           </div>
 

@@ -1617,6 +1617,111 @@ h2 {
   white-space: nowrap;
 }
 
+.chip-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.chip.active .chip-count {
+  background: rgba(0, 0, 0, 0.18);
+  color: inherit;
+}
+
+/* 每种网盘类型下横排展示各渠道的有效资源数 */
+.source-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 18px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.source-stats-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.source-stats-head em {
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+  font-size: 11px;
+  font-style: normal;
+}
+
+.source-stats-hint {
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.source-stats-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.source-stats-cloud {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 98px;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.source-stats-cloud b {
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.source-stats-channels {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.source-stats-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.source-stats-chip b {
+  color: var(--text);
+  font-size: 11px;
+}
+
 .channel-warnings {
   margin-bottom: 16px;
   padding: 12px 15px;
@@ -2590,6 +2695,87 @@ h2 {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+/* 网盘播放能力标注 */
+.playable-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+  font-size: 11px;
+}
+
+.playable-legend-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.playable-legend-hint {
+  color: var(--faint);
+}
+
+.playable-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.playable-badge em {
+  font-style: normal;
+  padding: 0 5px;
+  border-radius: 99px;
+  font-size: 10px;
+}
+
+.playable-badge.direct {
+  border-color: rgba(74, 222, 128, 0.28);
+  color: #a6e6b8;
+}
+
+.playable-badge.direct em {
+  background: rgba(74, 222, 128, 0.16);
+  color: #b8f0c6;
+}
+
+.playable-badge.login {
+  border-color: rgba(251, 191, 36, 0.24);
+  color: #e6c982;
+}
+
+.playable-badge.login em {
+  background: rgba(251, 191, 36, 0.14);
+  color: #f0dca6;
+}
+
+.channel-playable {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+  color: var(--faint);
+  font-size: 10px;
+}
+
+.channel-playable-label {
+  color: var(--faint);
 }
 
 .settings-note {

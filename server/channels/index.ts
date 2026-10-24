@@ -46,11 +46,13 @@ export async function searchOneChannel(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const links = await dispatch(query, channel, controller.signal);
+    const linkCount = links.length;
     channelHealth(channel.id, true);
     return {
       channel,
       links,
       ms: Date.now() - started,
+      linkCount,
     };
   } catch (error) {
     const message =
@@ -65,6 +67,7 @@ export async function searchOneChannel(
       links: [],
       error: message,
       ms: Date.now() - started,
+      linkCount: 0,
     };
   } finally {
     clearTimeout(timer);
@@ -146,7 +149,20 @@ export const CHANNEL_PRESETS = [
     name: 'PanSou（默认）',
     baseUrl: 'http://localhost:8888',
     description: '开源自建聚合搜索，支持 Telegram 频道和插件。默认地址为本机 8888 端口。',
-    config: {},
+    config: { playableCloudTypes: ['mobile', 'quark'] },
+  },
+  {
+    type: 'pansou',
+    name: '移动云盘（全源聚合）',
+    baseUrl: 'http://localhost:8888',
+    description:
+      '在 PanSou 的全部来源（TG 频道 + 插件）里只筛选移动云盘（139）链接，尽量多凑一些移动资源。',
+    config: {
+      src: 'all',
+      onlyCloudTypes: ['mobile'],
+      playableCloudTypes: ['mobile'],
+      timeoutMs: 24000,
+    },
   },
   {
     type: 'pansou',
@@ -156,8 +172,8 @@ export const CHANNEL_PRESETS = [
       '通过 PanSou 搜索 Telegram 上专门发布移动云盘（139）资源的频道。只在筛选“移动云盘”时发起请求。',
     config: {
       src: 'tg',
-      channels: ['yunpan139'],
       onlyCloudTypes: ['mobile'],
+      playableCloudTypes: ['mobile'],
       timeoutMs: 20000,
     },
   },
@@ -166,7 +182,7 @@ export const CHANNEL_PRESETS = [
     name: '竹云盘搜',
     baseUrl: 'https://pan.zhuyunso.top',
     description: '公共网盘搜索引擎，支持夸克、百度、迅雷等。无需配置即可使用，公共节点可能限流。',
-    config: { maxDecode: 20, timeoutMs: 6500 },
+    config: { maxDecode: 20, timeoutMs: 6500, playableCloudTypes: ['mobile', 'quark'] },
   },
   {
     type: 'pansou',
@@ -191,6 +207,7 @@ export const CHANNEL_PRESETS = [
         'kuakedongman',
       ],
       onlyCloudTypes: ['quark'],
+      playableCloudTypes: ['quark'],
       timeoutMs: 20000,
     },
   },
@@ -204,6 +221,7 @@ export const CHANNEL_PRESETS = [
       src: 'plugin',
       plugins: ['qqpd'],
       onlyCloudTypes: ['quark'],
+      playableCloudTypes: ['quark', 'mobile'],
       timeoutMs: 20000,
     },
   },
@@ -227,6 +245,7 @@ export const CHANNEL_PRESETS = [
       },
       maxResults: 50,
       timeoutMs: 12000,
+      playableCloudTypes: ['mobile', 'quark'],
     },
   },
   {
@@ -235,7 +254,7 @@ export const CHANNEL_PRESETS = [
     baseUrl: 'https://www.yunso.net',
     description:
       '公开网盘搜索接口，返回夸克、百度、迅雷、UC 等资源，无需登录。公共接口可能有频控。',
-    config: { maxResults: 60, timeoutMs: 12000 },
+    config: { maxResults: 60, timeoutMs: 12000, playableCloudTypes: ['mobile', 'quark'] },
   },
   {
     type: 'panws',
@@ -243,7 +262,7 @@ export const CHANNEL_PRESETS = [
     baseUrl: 'https://panws.net',
     description:
       '网页索引型网盘搜索，返回夸克、百度、迅雷等分享链接。每页约 20 条，公共站点可能限流。',
-    config: { maxResults: 40, timeoutMs: 12000 },
+    config: { maxResults: 40, timeoutMs: 12000, playableCloudTypes: ['mobile', 'quark'] },
   },
   {
     type: 'quarkpanso',
@@ -251,7 +270,12 @@ export const CHANNEL_PRESETS = [
     baseUrl: 'https://www.quarkpanso.com',
     description:
       '夸克资源搜索社区，结果以夸克为主。公共接口有频控，默认 60 秒最多请求一次，频控期间会自动跳过。',
-    config: { size: 15, timeoutMs: 15000, minIntervalMs: 60000 },
+    config: {
+      size: 15,
+      timeoutMs: 15000,
+      minIntervalMs: 60000,
+      playableCloudTypes: ['quark'],
+    },
   },
   {
     type: 'http',

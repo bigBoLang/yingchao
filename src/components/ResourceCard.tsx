@@ -93,6 +93,8 @@ export function ResourceCard({
       <div className="resource-content">
         <div className="resource-topline">
           <span className={`cloud-badge cloud-${resource.cloudType}`}>{cloudLabel}</span>
+          {isMobile ? <span className="playable-badge direct">免登录播放</span> : null}
+          {isQuark ? <span className="playable-badge login">需登录播放</span> : null}
           <span className="channel-badge">{resource.channelName || '未知渠道'}</span>
           <span className={`status-dot ${status.className}`} title={status.hint}>
             {resource.status === 'valid' ? <ShieldCheck size={12} /> : <span />}

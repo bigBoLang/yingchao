@@ -1,6 +1,7 @@
 import { config } from '../config.js';
 import {
   getRuntimeSettings,
+  getResourceChannelStats,
   getSubject,
   getSubjectSearchState,
   listChannels,
@@ -57,7 +58,9 @@ export async function searchSubjectResources(
         links: [],
         error: channel.ok ? undefined : channel.error,
         ms: 0,
+        linkCount: 0,
       })),
+      channelStats: getResourceChannelStats(subject.id),
       cached: true,
       searchedAt: state.lastSearchedAt,
     };
@@ -122,6 +125,7 @@ export async function searchSubjectResources(
     query: subject.title,
     resources: listResourcesForSubject(subject.id, cloudType, false),
     channels: results,
+    channelStats: getResourceChannelStats(subject.id),
     cached: false,
     searchedAt: now(),
   };
@@ -156,6 +160,7 @@ export async function searchOtherSubject(
     query: title,
     resources,
     channels: results,
+    channelStats: [],
     cached: false,
     searchedAt: now(),
   };

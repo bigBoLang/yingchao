@@ -300,6 +300,8 @@ export async function resolveMobileFilePlay(options: {
   shareUrl: string;
   password?: string;
   fid: string;
+  /** 标记单流播放（TVBox 等客户端），播放代理不再拆并发分片。 */
+  single?: boolean;
 }): Promise<{ proxyUrl: string; directUrl: string; format: 'hls' | 'video' }> {
   const ref = parseMobileShare(options.shareUrl, options.password);
   if (!ref) throw new Error('不是有效的移动云盘分享链接');
@@ -326,7 +328,7 @@ export async function resolveMobileFilePlay(options: {
 
   return {
     directUrl,
-    proxyUrl: signPlayUrl(directUrl, 'https://yun.139.com/'),
+    proxyUrl: signPlayUrl(directUrl, 'https://yun.139.com/', 6 * 3600, undefined, undefined, options.single),
     format: isHls ? 'hls' : 'video',
   };
 }

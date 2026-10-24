@@ -274,11 +274,30 @@ function pickStream(videos: TvVideoInfo[]): { url: string; resolution: string } 
   return { url: best.url, resolution: String(best.resolution || '') };
 }
 
+/** 按偏好分辨率优先选择：TVBox 等客户端传 'high'（1080p）保证手机/盒子可硬解。 */
+function pickStreamWithPrefer(
+  videos: TvVideoInfo[],
+  prefer: string,
+): { url: string; resolution: string } | null {
+  const usable = videos.filter((item) => item.url);
+  usable.sort((a, b) => {
+    const rankA = a.resolution === prefer ? 0 : rankResolution(a.resolution) + 1;
+    const rankB = b.resolution === prefer ? 0 : rankResolution(b.resolution) + 1;
+    return rankA - rankB;
+  });
+  const best = usable[0];
+  if (!best?.url) return null;
+  return { url: best.url, resolution: String(best.resolution || '') };
+}
+
 // TV 端的 streaming 是转码后的 MP4（4K 也可用），走视频 CDN，比原文件直链快得多。
 // download 返回原文件直链，用于「原画」线路。
+// tvResolution 用于限制转码分辨率：TVBox 等客户端传 'high'（1080p），保证手机/盒子可硬解；
+// 不传时按 4K > 2K > … 优先最高画质（Web 端体验）。
 export async function resolveQuarkTvPlayUrl(
   fid: string,
   mode: 'streaming' | 'download' = getQuarkTvLinkMode(),
+  tvResolution?: string,
 ): Promise<QuarkTvPlayLink> {
   return withToken(async (accessToken) => {
     if (mode === 'streaming') {
@@ -288,12 +307,18 @@ export async function resolveQuarkTvPlayUrl(
           method: 'streaming',
           group_by: 'source',
           fid,
-          resolution: 'low,normal,high,super,2k,4k',
+          resolution:
+            tvResolution && tvResolution !== '4k'
+              ? `low,normal,${tvResolution}`
+              : 'low,normal,high,super,2k,4k',
           support: 'dolby_vision',
         },
         accessToken,
       )) as { data?: { video_info?: TvVideoInfo[] } };
-      const picked = pickStream(body.data?.video_info || []);
+      const picked =
+        tvResolution && tvResolution !== '4k'
+          ? pickStreamWithPrefer(body.data?.video_info || [], tvResolution)
+          : pickStream(body.data?.video_info || []);
       if (picked) return { url: picked.url, via: 'streaming' as const, resolution: picked.resolution };
     }
     const body = (await tvRequest(

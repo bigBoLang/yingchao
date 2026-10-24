@@ -622,6 +622,10 @@ export async function resolveQuarkFileDownload(options: {
   meta?: PlayTokenMeta;
   /** 播放代理的分片大小（MB）；不传用默认 2MB。 */
   chunkMb?: number;
+  /** 标记单流播放（TVBox 等客户端），播放代理不再拆并发分片。 */
+  single?: boolean;
+  /** TV 转码线路偏好的分辨率（如 'high' 1080p）；不传按最高画质。 */
+  tvResolution?: string;
 }): Promise<{
   proxyUrl: string;
   directUrl: string;
@@ -693,6 +697,7 @@ export async function resolveQuarkFileDownload(options: {
         6 * 3600,
         options.meta,
         options.chunkMb,
+        options.single,
       ),
       directUrl: cachedPlay.url,
       savedFid: saved.fid,
@@ -710,6 +715,7 @@ export async function resolveQuarkFileDownload(options: {
       const tv = await resolveQuarkTvPlayUrl(
         saved.fid,
         line === 'original' ? 'download' : 'streaming',
+        options.tvResolution,
       );
       directUrl = tv.url;
       resolution = tv.resolution || '';
@@ -731,7 +737,7 @@ export async function resolveQuarkFileDownload(options: {
   });
   pruneCache(playUrlCache, 500);
   return {
-    proxyUrl: signPlayUrl(directUrl, 'https://pan.quark.cn/', 6 * 3600, options.meta, options.chunkMb),
+    proxyUrl: signPlayUrl(directUrl, 'https://pan.quark.cn/', 6 * 3600, options.meta, options.chunkMb, options.single),
     directUrl,
     savedFid: saved.fid,
     reused: saved.reused,
@@ -824,6 +830,8 @@ export function signPlayUrl(
   ttlSeconds = 6 * 3600,
   meta?: PlayTokenMeta,
   chunkMb?: number,
+  /** 标记为单流播放（TVBox 等外部客户端用），播放代理不再拆并发分片。 */
+  single = false,
 ): string {
   const payload = JSON.stringify({
     u: url,
@@ -832,6 +840,7 @@ export function signPlayUrl(
     ...(meta ? { m: meta } : {}),
     // 分片大小随 token 一起签名：播放时按签名值决定并发拉流的分块策略。
     ...(chunkMb ? { c: chunkMb } : {}),
+    ...(single ? { s: 1 } : {}),
   });
   const encoded = Buffer.from(payload).toString('base64url');
   const signature = crypto
@@ -912,7 +921,13 @@ export function pickCachedPlayTarget(): {
 
 export function verifyPlayToken(
   token: string,
-): { url: string; referer: string; meta?: PlayTokenMeta; chunkMb?: number } | null {
+): {
+  url: string;
+  referer: string;
+  meta?: PlayTokenMeta;
+  chunkMb?: number;
+  single?: boolean;
+} | null {
   if (token.startsWith('s.')) {
     const id = token.slice(2);
     const target = shortPlayTargets.get(id);
@@ -939,6 +954,7 @@ export function verifyPlayToken(
       e?: number;
       m?: PlayTokenMeta;
       c?: number;
+      s?: number;
     };
     if (!payload.u || !payload.e || payload.e < Math.floor(Date.now() / 1000)) return null;
     return {
@@ -946,6 +962,7 @@ export function verifyPlayToken(
       referer: payload.r || '',
       ...(payload.m ? { meta: payload.m } : {}),
       ...(typeof payload.c === 'number' && payload.c > 0 ? { chunkMb: payload.c } : {}),
+      ...(payload.s === 1 ? { single: true } : {}),
     };
   } catch {
     return null;

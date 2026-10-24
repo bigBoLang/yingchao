@@ -614,6 +614,35 @@ export function listResourcesForSubject(
   return rows.map(rowToResource);
 }
 
+/**
+ * 按「网盘类型 + 渠道」统计某个影视条目下仍然有效的资源数量。
+ * 只统计 status = 'valid' 的链接，失效/未检测的不计入。
+ */
+export function getResourceChannelStats(
+  subjectId: string,
+): Array<{ cloudType: CloudType; channelId: string; channelName: string; count: number }> {
+  const rows = db
+    .prepare(
+      `SELECT cloud_type, channel_id, channel_name, COUNT(*) AS c
+       FROM resources
+       WHERE subject_id = ? AND status = 'valid'
+       GROUP BY cloud_type, channel_id, channel_name
+       ORDER BY cloud_type ASC, c DESC`,
+    )
+    .all(subjectId) as Array<{
+    cloud_type: string;
+    channel_id: string;
+    channel_name: string;
+    c: number;
+  }>;
+  return rows.map((row) => ({
+    cloudType: row.cloud_type as CloudType,
+    channelId: String(row.channel_id || ''),
+    channelName: String(row.channel_name || row.channel_id || '未知渠道'),
+    count: Number(row.c || 0),
+  }));
+}
+
 export function getResourceStatsForSubjects(ids: string[]): Record<string, number> {
   if (!ids.length) return {};
   const placeholders = ids.map(() => '?').join(',');
@@ -1030,13 +1059,54 @@ function ensureMobileChannel(): void {
       priority: 15,
       config: {
         src: 'tg',
-        channels: ['yunpan139'],
         onlyCloudTypes: ['mobile'],
+        playableCloudTypes: ['mobile'],
         timeoutMs: 20000,
       },
     });
   }
   setSetting('mobile_channel_seeded', true);
+}
+
+// 在 PanSou 的全部来源里只筛选移动云盘，尽量多凑一些 139 资源。
+function ensureMobileAllChannel(): void {
+  if (getSetting<boolean>('mobile_all_channel_seeded')) return;
+  if (!getChannel('pansou-mobile-all')) {
+    createChannel({
+      id: 'pansou-mobile-all',
+      name: '移动云盘（全源聚合）',
+      type: 'pansou',
+      baseUrl: config.pansouBaseUrl,
+      enabled: true,
+      priority: 14,
+      config: {
+        src: 'all',
+        onlyCloudTypes: ['mobile'],
+        playableCloudTypes: ['mobile'],
+        timeoutMs: 24000,
+      },
+    });
+  }
+  setSetting('mobile_all_channel_seeded', true);
+}
+
+// 老版本给 pansou-mobile 配了不存在的 TG 频道名，这里改成不限制频道，
+// 让 PanSou 用它自带的 TG 搜索源。
+function ensureMobileChannelConfig(): void {
+  if (getSetting<boolean>('mobile_channel_config_v2')) return;
+  const channel = getChannel('pansou-mobile');
+  if (channel) {
+    const { channels: _channels, ...rest } = channel.config as Record<string, unknown>;
+    updateChannel(channel.id, {
+      config: {
+        ...rest,
+        src: 'tg',
+        onlyCloudTypes: ['mobile'],
+        playableCloudTypes: ['mobile'],
+      },
+    });
+  }
+  setSetting('mobile_channel_config_v2', true);
 }
 
 // QQ 频道是目前除 TG 之外少数稳定产出移动云盘（139）链接的来源。
@@ -1055,6 +1125,7 @@ function ensureQqpdMobileChannel(): void {
         src: 'plugin',
         plugins: ['qqpd'],
         onlyCloudTypes: ['mobile'],
+        playableCloudTypes: ['quark', 'mobile'],
         timeoutMs: 20000,
       },
     });
@@ -1100,6 +1171,7 @@ function ensureExtraChannels(): void {
           'kuakedongman',
         ],
         onlyCloudTypes: ['quark'],
+        playableCloudTypes: ['quark'],
         timeoutMs: 20000,
       },
     },
@@ -1114,6 +1186,7 @@ function ensureExtraChannels(): void {
         src: 'plugin',
         plugins: ['qqpd'],
         onlyCloudTypes: ['quark'],
+        playableCloudTypes: ['quark', 'mobile'],
         timeoutMs: 20000,
       },
     },
@@ -1139,6 +1212,7 @@ function ensureExtraChannels(): void {
         },
         maxResults: 50,
         timeoutMs: 12000,
+        playableCloudTypes: ['mobile', 'quark'],
       },
     },
     {
@@ -1149,7 +1223,7 @@ function ensureExtraChannels(): void {
       enabled: true,
       priority: 31,
       skip: !config.enableYunso,
-      config: { maxResults: 60, timeoutMs: 12000 },
+      config: { maxResults: 60, timeoutMs: 12000, playableCloudTypes: ['mobile', 'quark'] },
     },
     {
       id: 'panws-default',
@@ -1159,7 +1233,7 @@ function ensureExtraChannels(): void {
       enabled: true,
       priority: 32,
       skip: !config.enablePanws,
-      config: { maxResults: 40, timeoutMs: 12000 },
+      config: { maxResults: 40, timeoutMs: 12000, playableCloudTypes: ['mobile', 'quark'] },
     },
     {
       id: 'quarkpanso-default',
@@ -1169,7 +1243,12 @@ function ensureExtraChannels(): void {
       enabled: true,
       priority: 33,
       skip: !config.enableQuarkPanSo,
-      config: { size: 15, timeoutMs: 15000, minIntervalMs: 60000 },
+      config: {
+        size: 15,
+        timeoutMs: 15000,
+        minIntervalMs: 60000,
+        playableCloudTypes: ['quark'],
+      },
     },
   ];
   for (const seed of seeds) {
@@ -1180,11 +1259,49 @@ function ensureExtraChannels(): void {
   setSetting('extra_channels_seeded_v2', true);
 }
 
+// 已有数据库里的渠道 config 没有 playableCloudTypes，这里按渠道类型补齐一次，
+// 让设置页能标注「这个渠道能搜到哪些可播放网盘」。之后不再覆盖用户自定义配置。
+function ensurePlayableMetadata(): void {
+  if (getSetting<boolean>('playable_metadata_v2')) return;
+  const byType: Partial<Record<ChannelType, string[]>> = {
+    pansou: ['mobile', 'quark'],
+    zhuyun: ['mobile', 'quark'],
+    http: ['mobile', 'quark'],
+    yunso: ['mobile', 'quark'],
+    panws: ['mobile', 'quark'],
+    quarkpanso: ['quark'],
+  };
+  for (const channel of listChannels()) {
+    const current = channel.config?.playableCloudTypes;
+    // v1 已写入的粗粒度值（按渠道类型）需要按 onlyCloudTypes 修正，所以 v2 重新计算一次。
+    const only = channel.config?.onlyCloudTypes;
+    const types =
+      Array.isArray(only) && only.length > 0
+        ? only.map(String)
+        : byType[channel.type];
+    if (!types) continue;
+    if (
+      Array.isArray(current) &&
+      current.length === types.length &&
+      current.every((value, index) => String(value) === types[index])
+    ) {
+      continue;
+    }
+    updateChannel(channel.id, {
+      config: { ...channel.config, playableCloudTypes: types },
+    });
+  }
+  setSetting('playable_metadata_v2', true);
+}
+
 export function seedDefaults(): void {
   if (getSetting<boolean>('channels_seeded')) {
     ensureMobileChannel();
     ensureQqpdMobileChannel();
+    ensureMobileAllChannel();
+    ensureMobileChannelConfig();
     ensureExtraChannels();
+    ensurePlayableMetadata();
     return;
   }
 
@@ -1196,7 +1313,7 @@ export function seedDefaults(): void {
       baseUrl: config.pansouBaseUrl,
       enabled: true,
       priority: 10,
-      config: {},
+      config: { playableCloudTypes: ['mobile', 'quark'] },
     });
   }
   if (config.enableZhuyun && !getChannel('zhuyun-default')) {
@@ -1207,7 +1324,7 @@ export function seedDefaults(): void {
       baseUrl: config.zhuyunBaseUrl,
       enabled: true,
       priority: 20,
-      config: { maxDecode: 20, timeoutMs: 6500 },
+      config: { maxDecode: 20, timeoutMs: 6500, playableCloudTypes: ['mobile', 'quark'] },
     });
   }
   if (config.quarkCookie && getSetting('quark_cookie') == null) {
@@ -1238,7 +1355,10 @@ export function seedDefaults(): void {
   }
   ensureMobileChannel();
   ensureQqpdMobileChannel();
+  ensureMobileAllChannel();
+  ensureMobileChannelConfig();
   ensureExtraChannels();
+  ensurePlayableMetadata();
   setSetting('channels_seeded', true);
 }
 
