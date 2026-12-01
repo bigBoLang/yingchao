@@ -14,10 +14,10 @@ const DEFAULT_CONCURRENCY = 4;
 const MIN_CONCURRENCY = 4;
 const MAX_CONCURRENCY = 16;
 const INITIAL_CONCURRENCY = 6;
-const ADAPT_INTERVAL_MS = 1500;
+const ADAPT_INTERVAL_MS = 400;
 // 预取缓冲的硬上限：不管开多少路，未消费的分片总字节数不超过这个值。
 // 128MB 时 8MB 分片可同时挂 17 块，16 路自适应不会被预算压到 9 路。
-const PREFETCH_BUDGET_BYTES = 128 * 1024 * 1024;
+const PREFETCH_BUDGET_BYTES = 256 * 1024 * 1024;
 const CHUNK_TIMEOUT_MS = 120000;
 // 首块只用 512KB：原来要等整块 8MB 下完才回数据，起播会卡好几秒。
 const FIRST_CHUNK_SIZE = 512 * 1024;
@@ -258,7 +258,9 @@ export async function openQuarkRangeStream(
         if (failedChunks > 0) {
           limit = Math.max(MIN_CONCURRENCY, limit - 1);
         } else {
-          limit = Math.min(MAX_CONCURRENCY, limit + 1);
+          // 每个窗口 +2 路（vf 同款 rampStep），几秒内爬满 16 路，
+          // 不然起播阶段长时间半速跑。
+          limit = Math.min(MAX_CONCURRENCY, limit + 2);
         }
         if (limit !== previousLimit) options.onConcurrency?.(limit);
         fetchedInWindow = 0;
