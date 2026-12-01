@@ -245,27 +245,22 @@ export async function openQuarkRangeStream(
       let position = firstStart;
       let consumed = 0;
       let sampleAt = Date.now();
-      let lastSpeed = 0;
 
-      // 根据采样窗口内 CDN 实际拉取的字节在 4~16 路之间调整并发：
-      // 提速则加一路，明显变慢或出现失败则减一路。
-      // 用拉取字节而不是消费字节算，避免队头波动误判成「该降并发」。
+      // 调度采用 TCP 慢启动式：无失败就逐块爬升并发直到吃满带宽，
+      // 只有出现失败/超时才降档。不用「速度变慢就降」——那会死锁在低并发
+      //（速度低→降档→更慢→继续降），VideoFunnel 同款策略实测能稳在 10MB/s+。
       const adapt = () => {
         if (fixedConcurrency) return;
         const now = Date.now();
         const elapsed = (now - sampleAt) / 1000;
         if (elapsed * 1000 < ADAPT_INTERVAL_MS) return;
-        const speed = fetchedInWindow / elapsed;
         const previousLimit = limit;
         if (failedChunks > 0) {
           limit = Math.max(MIN_CONCURRENCY, limit - 1);
-        } else if (lastSpeed > 0 && speed > lastSpeed * 1.08) {
+        } else {
           limit = Math.min(MAX_CONCURRENCY, limit + 1);
-        } else if (lastSpeed > 0 && speed < lastSpeed * 0.85) {
-          limit = Math.max(MIN_CONCURRENCY, limit - 1);
         }
         if (limit !== previousLimit) options.onConcurrency?.(limit);
-        lastSpeed = lastSpeed > 0 ? lastSpeed * 0.4 + speed * 0.6 : speed;
         fetchedInWindow = 0;
         sampleAt = now;
         failedChunks = 0;
