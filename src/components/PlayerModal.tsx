@@ -226,7 +226,7 @@ export function PlayerModal({
         size: file.size,
         // 只保留原画线路：8MB 大分片，由服务端按签名 token 做多线程并发。
         line: 'original',
-        chunkMb: 8,
+        chunkMb: 16,
       }),
     })
       .then((result) => {

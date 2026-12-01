@@ -1033,7 +1033,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
             name: parsed.n,
             size: Number(parsed.s || 0),
             line: 'original',
-            chunkMb: 8,
+            chunkMb: 16,
           });
           proxyUrl = result.proxyUrl;
           streamResolveCache.set(key, { proxyUrl, at: Date.now() });

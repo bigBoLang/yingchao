@@ -4,8 +4,8 @@ import { quarkFetch as fetch } from './direct-fetch.js';
 // 夸克直链对单连接有明显限速。浏览器播放时通常只发一个大 Range 请求，
 // 这里把一个 Range 拆成多个小块并发拉取，再按顺序喂给播放器。
 // 这样不会改变播放器看到的内容，但能利用会员账号的多连接带宽。
-// 分片太大时播放器要等整块下完才有数据，8MB 实测会出现约 3.8 秒空档；
-// 2MB 能把间隔压到 1.5 秒左右，吞吐基本不变，内存占用也更低。
+// 分片现在是边下边推（streamBody），不存在「等整块下完」的空档，
+// 所以默认 2MB 保底、实际播放/strm 走 16MB 大块叠吞吐。
 const DEFAULT_CHUNK_SIZE = 2 * 1024 * 1024;
 const DEFAULT_CONCURRENCY = 4;
 // 夸克对非会员是「单连接限速」，聚合带宽随连接数缓慢上升：
@@ -103,12 +103,21 @@ export async function openQuarkRangeStream(
     options.signal.removeEventListener('abort', onAbort);
   };
 
-  // 主链 + 备用链：同一份文件的多个 CDN 入口，按分片轮流使用。
+  // 主链 + 备用链：同一份文件的多个 CDN 入口。平时轮流分片叠加带宽；
+  // 某条链失败后进入 60s 冷却，期间分片只走健康链，避免坏链拖垮整条流。
   const urls = options.urls?.filter(Boolean).length ? options.urls.filter(Boolean) : [options.url];
   let urlCursor = 0;
+  const linkCooldown = urls.map(() => 0);
 
-  async function fetchChunk(url: string, start: number, end: number): Promise<Response> {
-    const response = await fetch(url, {
+  const pickPrimary = (): number => {
+    const now = Date.now();
+    const healthy = urls.map((_, i) => i).filter((i) => linkCooldown[i] <= now);
+    const pool = healthy.length ? healthy : urls.map((_, i) => i);
+    return pool[urlCursor++ % pool.length];
+  };
+
+  async function fetchChunk(urlIndex: number, start: number, end: number): Promise<Response> {
+    const response = await fetch(urls[urlIndex], {
       headers: {
         ...options.headers,
         Range: `bytes=${start + skip}-${end + skip}`,
@@ -125,6 +134,9 @@ export async function openQuarkRangeStream(
     return response;
   }
 
+  // 预取分片要「积极」把数据拉进内存：undici 的流有背压，
+  // 不消费的话连接会停滞，并发就名存实亡。所以除当前块边推边读外，
+  // 预取块一律整块并行下载。
   async function readBody(response: Response, expected: number): Promise<Buffer> {
     const reader = response.body?.getReader();
     if (!reader) throw new Error('上游没有返回数据流');
@@ -133,9 +145,10 @@ export async function openQuarkRangeStream(
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (!value) continue;
+      if (!value || !value.length) continue;
       parts.push(value);
       received += value.length;
+      fetchedInWindow += value.length;
       // 按实际到达的字节回调，这样并发分片下网速统计也是连续的。
       options.onBytes?.(value.length);
     }
@@ -143,13 +156,15 @@ export async function openQuarkRangeStream(
     return Buffer.concat(parts, received);
   }
 
+  let fetchedInWindow = 0;
+
   try {
     const firstStart = parsed.start;
     const firstEnd = Math.min(
       parsed.end ?? firstStart + firstSize - 1,
       firstStart + firstSize - 1,
     );
-    const firstResponse = await fetchChunk(urls[0], firstStart, firstEnd);
+    const firstResponse = await fetchChunk(0, firstStart, firstEnd);
     const upstreamTotal = parseTotal(firstResponse.headers.get('content-range'));
     const total = upstreamTotal ? upstreamTotal - skip : null;
     if (!total || firstStart >= total) {
@@ -161,14 +176,6 @@ export async function openQuarkRangeStream(
 
     const end = Math.min(parsed.end ?? total - 1, total - 1);
     const firstExpected = Math.min(firstSize, end - firstStart + 1);
-    let firstBuffer: Buffer;
-    try {
-      firstBuffer = await readBody(firstResponse, firstExpected);
-    } catch {
-      cleanup();
-      controller.abort();
-      return null;
-    }
 
     const status = options.range ? 206 : 200;
     const contentLength = end - firstStart + 1;
@@ -185,7 +192,7 @@ export async function openQuarkRangeStream(
     }
 
     const pending = new Map<number, Promise<Buffer>>();
-    let pendingBytes = firstBuffer.length;
+    let pendingBytes = firstExpected;
     let nextStart = firstStart + firstExpected;
     // 采样窗口内失败的分片数，用于触发降并发。
     let failedChunks = 0;
@@ -193,19 +200,19 @@ export async function openQuarkRangeStream(
     const schedule = (start: number) => {
       const chunkEnd = Math.min(start + chunkSize - 1, end);
       const expected = chunkEnd - start + 1;
-      // 每个分片换一条链，让两条 CDN 同时出力。
-      const primary = urlCursor++ % urls.length;
+      // 每个分片换一条链，让两条 CDN 同时出力；链进冷却后自动避开。
+      const primary = pickPrimary();
       // CDN 偶发断流会让整条播放中断；单块失败时换一条链重试一次。
       const fetchWithRetry = async (): Promise<Buffer> => {
         let lastError: unknown;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          const url = urls[(primary + attempt) % urls.length];
+        for (let attempt = 0; attempt < urls.length; attempt++) {
+          const urlIndex = attempt === 0 ? primary : (primary + attempt) % urls.length;
           try {
-            const response = await fetchChunk(url, start, chunkEnd);
-            return await readBody(response, expected);
+            return await readBody(await fetchChunk(urlIndex, start, chunkEnd), expected);
           } catch (error) {
             lastError = error;
             failedChunks += 1;
+            linkCooldown[urlIndex] = Date.now() + 60_000;
             if (controller.signal.aborted) break;
             await new Promise((resolve) => setTimeout(resolve, 200));
           }
@@ -234,20 +241,21 @@ export async function openQuarkRangeStream(
 
     fill();
 
-    async function* chunks(): AsyncGenerator<Buffer> {
+    async function* chunks(): AsyncGenerator<Uint8Array> {
       let position = firstStart;
       let consumed = 0;
-      let sampleBytes = 0;
       let sampleAt = Date.now();
       let lastSpeed = 0;
 
-      // 根据最近窗口的实际吞吐在 4~8 路之间调整并发：提速则加一路，明显变慢或出现失败则减一路。
+      // 根据采样窗口内 CDN 实际拉取的字节在 4~16 路之间调整并发：
+      // 提速则加一路，明显变慢或出现失败则减一路。
+      // 用拉取字节而不是消费字节算，避免队头波动误判成「该降并发」。
       const adapt = () => {
         if (fixedConcurrency) return;
         const now = Date.now();
         const elapsed = (now - sampleAt) / 1000;
         if (elapsed * 1000 < ADAPT_INTERVAL_MS) return;
-        const speed = (consumed - sampleBytes) / elapsed;
+        const speed = fetchedInWindow / elapsed;
         const previousLimit = limit;
         if (failedChunks > 0) {
           limit = Math.max(MIN_CONCURRENCY, limit - 1);
@@ -258,15 +266,28 @@ export async function openQuarkRangeStream(
         }
         if (limit !== previousLimit) options.onConcurrency?.(limit);
         lastSpeed = lastSpeed > 0 ? lastSpeed * 0.4 + speed * 0.6 : speed;
-        sampleBytes = consumed;
+        fetchedInWindow = 0;
         sampleAt = now;
         failedChunks = 0;
       };
 
       try {
-        yield firstBuffer;
-        position += firstBuffer.length;
-        consumed += firstBuffer.length;
+        // 首块边读边推：起播不等整块，512KB 一到就开始出画面。
+        let firstReceived = 0;
+        const firstReader = firstResponse.body?.getReader();
+        if (!firstReader) throw new Error('上游没有返回数据流');
+        while (true) {
+          const { done, value } = await firstReader.read();
+          if (done) break;
+          if (!value || !value.length) continue;
+          firstReceived += value.length;
+          consumed += value.length;
+          fetchedInWindow += value.length;
+          options.onBytes?.(value.length);
+          yield value;
+        }
+        if (firstReceived !== firstExpected) throw new Error('上游分段数据不完整');
+        position += firstExpected;
 
         while (position <= end) {
           const promise = pending.get(position);
