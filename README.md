@@ -119,16 +119,17 @@ cloudflared tunnel --url http://localhost:8787
 
 > **注意**：播放流量会经过影巢所在机器。夸克播放需要先在「设置」中配置夸克 Cookie；局域网内使用速度最快，走 Cloudflare 隧道时速度受上传带宽限制，建议电视端与影巢同一局域网，或把影巢部署在可直连的机器上。
 
-## 📥 导出到 Emby / 爆米花
+## 📥 导入到 Emby / 爆米花
 
-详情页的资源卡片上有「导出到媒体库」按钮，把网盘里的视频写成一个极小的 `.strm` 文件（只是指向影巢的播放地址，不占磁盘），Emby / Jellyfin / 爆米花扫到后即可像本地文件一样播放：
+详情页的资源卡片上有「导入到媒体库」按钮，把网盘里的视频写成一个极小的 `.strm` 文件（只是指向影巢的播放地址，不占磁盘），Emby / Jellyfin / 爆米花扫到后即可像本地文件一样播放：
 
-- **电影**：自动挑选该条目下「真实文件最大」的那个资源导出，同目录生成 `movie.nfo` 和 `poster.jpg`，不依赖 Emby 联网刮削
-- **剧集**：点卡片上的「整部导入」，自动选一个视频数量最多的分享，按文件名解析 `SxxExx` / `第N季第N集` 分季，写成 `剧集/<剧名>/Season N/<剧名>.S01E01.strm`
-- **自动刷新**：导出后调用 Emby API 只刷新目标媒体库，不用手动「扫描媒体库」，爆米花很快就能看到新条目
+- **电影**：自动挑选该条目下「真实文件最大」的那个资源导入，同目录生成 `movie.nfo` 和 `poster.jpg`，不依赖 Emby 联网刮削
+- **剧集**：点卡片上的「整部导入」，自动选一个视频数量最多的分享，按文件名解析 `SxxExx` / `第N季第N集` 分季，写成 `<剧名>/Season N/<剧名>.S01E01.strm`
+- **目录结构**：电影和剧集不再分子目录，全部散列在媒体库根目录下，Emby 里直接平铺展示
+- **自动刷新**：导入后调用 Emby API 只刷新目标媒体库，不用手动「扫描媒体库」，爆米花很快就能看到新条目
 
 > Emby 默认使用自签证书，影巢对 Emby 请求默认放行；如需严格校验证书，设置 `EMBY_INSECURE=0`。
-> 导出目录必须和 Emby 媒体库指向同一个路径（同一台机器或已挂载的共享目录）。
+> 导入目录必须和 Emby 媒体库指向同一个路径（同一台机器或已挂载的共享目录）。
 
 ![export](docs/screenshots/detail-resources.jpg)
 
@@ -173,8 +174,8 @@ cloudflared tunnel --url http://localhost:8787
 | `ALLOW_PRIVATE_HOSTS` | 允许自定义渠道/视频直链访问内网地址（默认 `false`） |
 | `HISTORY_REFRESH_HOURS` | 播放记录相关作品的资源刷新与优先巡检间隔（默认 6 小时） |
 | `QUARK_SPACE_THRESHOLD` | 网盘占用超过该比例时，转存前清理播放缓存目录（默认 0.7） |
-| `STRM_DIR` | 导出到媒体库的根目录（默认 `~/Movies/CineNest`） |
-| `EMBY_URL` / `EMBY_TOKEN` | Emby 地址与 API Key，配置后导出会自动刷新媒体库 |
+| `STRM_DIR` | 导入到媒体库的根目录（默认 `~/Movies/CineNest`） |
+| `EMBY_URL` / `EMBY_TOKEN` | Emby 地址与 API Key，配置后导入会自动刷新媒体库 |
 | `EMBY_LIBRARY_NAME` | 要刷新的 Emby 媒体库名称（默认 `影巢`） |
 | `EMBY_INSECURE` | Emby 自签证书放行（默认 `1`，设为 `0` 则严格校验） |
 

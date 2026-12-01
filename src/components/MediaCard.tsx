@@ -68,6 +68,7 @@ export function MediaCard({ subject, eager = false }: { subject: Subject; eager?
               type="button"
               className="media-quick-btn"
               title="整部导入媒体库"
+              tabIndex={-1}
               onClick={exportSeries}
             >
               <Download size={14} />
@@ -78,6 +79,7 @@ export function MediaCard({ subject, eager = false }: { subject: Subject; eager?
             type="button"
             className="media-quick-btn"
             title="导入最佳资源"
+            tabIndex={-1}
             onClick={subject.type === 'tv' ? undefined : exportMovie}
           >
             <FolderOpen size={14} />

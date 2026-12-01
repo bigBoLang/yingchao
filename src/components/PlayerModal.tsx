@@ -362,7 +362,7 @@ export function PlayerModal({
     if (protocol) handlePlayerClick(defaultPlayer, protocol);
   }, [lineUrl, defaultPlayer, protocols, handlePlayerClick, mpvCommand, playUrl, configLoaded]);
 
-  // 导出 .strm 到媒体库目录：Emby 扫描后即可直接播放（地址长期有效）。
+  // 导入 .strm 到媒体库目录：Emby 扫描后即可直接播放（地址长期有效）。
   const exportStrm = async () => {
     if (!file?.fid) {
       toast.push('请先选择一个视频文件', 'error');
@@ -384,7 +384,7 @@ export function PlayerModal({
       if (result.error) throw new Error(result.error);
       toast.push(`已写入 ${result.path || '媒体库'}${(result as any).embyRefreshed ? '，Emby 已刷新' : ''}`, 'success');
     } catch (error) {
-      toast.push(error instanceof Error ? error.message : '导出失败', 'error');
+      toast.push(error instanceof Error ? error.message : '导入失败', 'error');
     }
   };
 
@@ -521,10 +521,10 @@ export function PlayerModal({
                   type="button"
                   className="btn btn-ghost btn-sm"
                   onClick={() => void exportStrm()}
-                  title="写入 Emby 媒体库目录（~/Movies/CineNest），地址长期有效"
+                  title="把当前文件导入 Emby 媒体库（.strm，地址长期有效）"
                 >
                   <FolderOpen size={15} />
-                  导出到媒体库
+                  导入到媒体库
                 </button>
                 {!ios && !android ? (
                   <>

@@ -89,15 +89,15 @@ export const config = {
   autoLanRedirect: process.env.AUTO_LAN_REDIRECT !== 'false',
   // 有多块网卡时可手动指定局域网地址，不填则自动选择 en0 / 192.168.x
   lanIp: process.env.LAN_IP || '',
-  // Emby 媒体库目录：导出 .strm 时写到这里
+  // Emby 媒体库目录：导入 .strm 时写到这里
   strmDir: process.env.STRM_DIR || path.join(os.homedir(), 'Movies', 'CineNest'),
-  // Emby 服务地址 + token：导出后自动触发该媒体库刷新，让客户端（爆米花等）立刻可见
+  // Emby 服务地址 + token：导入后自动触发该媒体库刷新，让客户端（爆米花等）立刻可见
   embyUrl: process.env.EMBY_URL || '',
   embyToken: process.env.EMBY_TOKEN || '',
   embyLibraryName: process.env.EMBY_LIBRARY_NAME || '影巢',
   // Emby 默认用自签证书，Node 的 fetch 会直接拒绝；本地访问时默认放行（EMBY_INSECURE=0 可关闭）
   embyInsecure: process.env.EMBY_INSECURE !== '0',
-  // 导出 .strm 时写入的对外地址（如 https://yingchao.example.com）；不填则按浏览器访问地址推断
+  // 导入 .strm 时写入的对外地址（如 https://yingchao.example.com）；不填则按浏览器访问地址推断
   strmBaseUrl: process.env.STRM_BASE_URL || '',
   userAgent:
     process.env.USER_AGENT ||

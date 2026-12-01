@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { Readable, Transform } from 'node:stream';
 import { Agent, fetch as undiciFetch } from 'undici';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -973,7 +974,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  /** 导出 .strm 时用的对外地址：优先 STRM_BASE_URL，其次浏览器 Origin/Referer，最后按请求头拼。 */
+  /** 导入 .strm 时用的对外地址：优先 STRM_BASE_URL，其次浏览器 Origin/Referer，最后按请求头拼。 */
   function exportBase(request: FastifyRequest): string {
     if (config.strmBaseUrl) return config.strmBaseUrl.replace(/\/+$/, '');
     const origin = request.headers.origin || request.headers.referer;
@@ -989,7 +990,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const proto = xfProto || 'http';
     const host = xfHost || String(request.headers.host || `${config.host}:${config.port}`);
     const base = `${proto}://${host}`.replace(/\/+$/, '');
-    // 在本机用 127.0.0.1 触发导出时，改成 PUBLIC_IP，否则手机/电视上的播放器打不开
+    // 在本机用 127.0.0.1 触发导入时，改成 PUBLIC_IP，否则手机/电视上的播放器打不开
     if (config.publicIp && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|$)/.test(base)) {
       const pub = config.publicIp.includes('://') ? config.publicIp : `https://${config.publicIp}`;
       return pub.replace(/\/+$/, '');
@@ -998,38 +999,65 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   }
 
   // 给 Emby 用的长期播放地址：每次访问重新解析直链，再跳到最新的 /api/play token。
-  app.get('/api/stream/:key', async (request, reply) => {
-    const { key } = request.params as { key: string };
-    const parsed = verifyStreamKey(key);
-    if (!parsed) {
-      reply.code(403);
-      return '播放链接无效或已过期';
-    }
-    const resource = getResource(parsed.r);
-    if (!resource) {
-      reply.code(404);
-      return '资源不存在';
-    }
-    try {
-      const result = await resolveQuarkFileDownload({
-        shareUrl: resource.url,
-        password: resource.password,
-        fid: parsed.f,
-        name: parsed.n,
-        size: Number(parsed.s || 0),
-        line: 'original',
-        chunkMb: 8,
-      });
-      const proto = String(request.headers['x-forwarded-proto'] || 'http');
-      const host = String(request.headers.host || `${config.host}:${config.port}`);
-      return reply.redirect(`${proto}://${host}${result.proxyUrl}`, 302);
-    } catch (error) {
-      reply.code(502);
-      return errorMessage(error);
-    }
+  // 给 Emby 用的长期播放地址：直接转发视频流（不再 302），
+  // 解析结果缓存 10 分钟，避免播放器每次 HEAD/拖动进度条都重新转存+取链。
+  const streamResolveCache = new Map<string, { proxyUrl: string; at: number }>();
+  const STREAM_RESOLVE_TTL = 10 * 60 * 1000;
+
+  app.route({
+    method: ['GET', 'HEAD'],
+    url: '/api/stream/:key',
+    handler: async (request, reply) => {
+      const { key } = request.params as { key: string };
+      const parsed = verifyStreamKey(key);
+      if (!parsed) {
+        reply.code(403);
+        return '播放链接无效或已过期';
+      }
+      const resource = getResource(parsed.r);
+      if (!resource) {
+        reply.code(404);
+        return '资源不存在';
+      }
+      let proxyUrl = '';
+      const cached = streamResolveCache.get(key);
+      if (cached && Date.now() - cached.at < STREAM_RESOLVE_TTL) {
+        proxyUrl = cached.proxyUrl;
+      }
+      if (!proxyUrl) {
+        try {
+          const result = await resolveQuarkFileDownload({
+            shareUrl: resource.url,
+            password: resource.password,
+            fid: parsed.f,
+            name: parsed.n,
+            size: Number(parsed.s || 0),
+            line: 'original',
+            chunkMb: 8,
+          });
+          proxyUrl = result.proxyUrl;
+          streamResolveCache.set(key, { proxyUrl, at: Date.now() });
+          if (streamResolveCache.size > 300) {
+            const oldest = streamResolveCache.keys().next().value;
+            if (oldest) streamResolveCache.delete(oldest);
+          }
+        } catch (error) {
+          reply.code(502);
+          return errorMessage(error);
+        }
+      }
+      const target = verifyPlayToken(proxyUrl.replace(/^\/api\/play\//, ''));
+      if (!target) {
+        streamResolveCache.delete(key);
+        reply.code(502);
+        return '播放地址解析失败';
+      }
+      reply.header('Access-Control-Allow-Origin', '*');
+      return proxyStream(request, reply, target, key);
+    },
   });
 
-  // 把某个文件导出成 .strm，写进媒体库目录（默认 ~/Movies/CineNest）。
+  // 把某个文件导入成 .strm，写进媒体库目录（默认 ~/Movies/CineNest）。
   /** 从文件名里解析「第 N 季 + 第 M 集」，返回 season/episode；没有则 null。 */
   function parseSeasonEpisode(name: string): { season: number; episode: number } | null {
     const s = name;
@@ -1044,7 +1072,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return null;
   }
 
-  /** 导出后触发 Emby 局部刷新，让爆米花等客户端立刻看到新条目。 */
+  /** 导入后触发 Emby 局部刷新，让爆米花等客户端立刻看到新条目。 */
   async function refreshEmbyLibrary(): Promise<boolean> {
     if (!config.embyUrl || !config.embyToken) return false;
     const base = config.embyUrl.replace(/\/+$/, '');
@@ -1123,7 +1151,7 @@ ${uniqueid}
     fs.writeFileSync(path.join(dir, kind === 'movie' ? 'movie.nfo' : 'tvshow.nfo'), nfo, 'utf8');
   }
 
-  /** 下载豆瓣海报存成 poster.jpg（失败则跳过，不阻塞导出）。 */
+  /** 下载豆瓣海报存成 poster.jpg + fanart.jpg（失败则跳过，不阻塞导入）。 */
   async function downloadPoster(posterUrl: string, dir: string): Promise<void> {
     if (!posterUrl.startsWith('http')) return;
     try {
@@ -1135,8 +1163,10 @@ ${uniqueid}
       const buf = Buffer.from(await res.arrayBuffer());
       if (buf.length < 1000) return;
       fs.writeFileSync(path.join(dir, 'poster.jpg'), buf);
+      // 背景图（fanart）：剧集详情页的头图靠它，没有就只剩一块黑的
+      fs.writeFileSync(path.join(dir, 'fanart.jpg'), buf);
     } catch {
-      // 海报下载失败不影响导出
+      // 海报下载失败不影响导入
     }
   }
 
@@ -1174,8 +1204,8 @@ ${uniqueid}
     const root = config.strmDir;
     const dir =
       mediaType === 'tv'
-        ? path.join(root, '剧集', title)
-        : path.join(root, '电影', year ? `${title} (${year})` : title);
+        ? path.join(root, title)
+        : path.join(root, year ? `${title} (${year})` : title);
     const strmName =
       mediaType === 'tv' ? `${fileName.replace(/\.[^.]+$/, '')}.strm` : `${title}.strm`;
     try {
@@ -1196,7 +1226,7 @@ ${uniqueid}
     }
   });
 
-  // 把整部剧导入媒体库：挑一个「分集最全」的分享，导出它的所有分集
+  // 把整部剧导入媒体库：挑一个「分集最全」的分享，导入它的所有分集
   app.post('/api/strm/export-series', async (request, reply) => {
     const body = (request.body || {}) as { subjectId?: string; title?: string };
     if (!body.subjectId) {
@@ -1243,7 +1273,7 @@ ${uniqueid}
       const key = signStreamKey({ r: best.resource.id, f: video.fid, n: video.name, s: Number(video.size || 0) });
       const se = parseSeasonEpisode(video.name);
       const seasonNo = se ? se.season : 1;
-      const dir = path.join(config.strmDir, '剧集', title, `Season ${seasonNo}`);
+      const dir = path.join(config.strmDir, title, `Season ${seasonNo}`);
       fs.mkdirSync(dir, { recursive: true });
       const strmName = se
         ? `${stem}.S${String(seasonNo).padStart(2, '0')}E${String(se.episode).padStart(2, '0')}.strm`
@@ -1254,14 +1284,14 @@ ${uniqueid}
     }
 
     // 写剧集 NFO + 海报
-    const showDir = path.join(config.strmDir, '剧集', title);
+    const showDir = path.join(config.strmDir, title);
     writeNfo(showDir, 'tvshow', subject);
     if (subject.poster) await downloadPoster(subject.poster, showDir);
     const refreshed = await refreshEmbyLibrary();
     return { ok: true, count: results.length, embyRefreshed: refreshed, paths: results.map((r) => r.path) };
   });
 
-  // 电影：自动选最佳资源（真实文件最大）导出到媒体库
+  // 电影：自动选最佳资源（真实文件最大）导入到媒体库
   app.post('/api/strm/export-best', async (request, reply) => {
     const body = (request.body || {}) as { subjectId?: string };
     if (!body.subjectId) {
@@ -1284,7 +1314,7 @@ ${uniqueid}
         const title = subject.title.replace(/[/:\?*"<>|]/g, ' ').trim();
         const key = signStreamKey({ r: resource.id, f: video.fid, n: video.name, s: Number(video.size || 0) });
         const base = exportBase(request);
-        const dir = path.join(config.strmDir, '电影', subject.year ? `${title} (${subject.year})` : title);
+        const dir = path.join(config.strmDir, subject.year ? `${title} (${subject.year})` : title);
         fs.mkdirSync(dir, { recursive: true });
         const filePath = path.join(dir, `${title}.strm`);
         fs.writeFileSync(filePath, `${base}/api/stream/${key}\n`, 'utf8');
@@ -1366,6 +1396,20 @@ ${uniqueid}
       reply.code(403);
       return { error: '只允许代理豆瓣图片' };
     }
+    // 本地磁盘缓存：海报基本不变，缓存后手机端翻页/重进详情页不再等豆瓣
+    const cacheKey = crypto.createHash('sha1').update(target).digest('hex');
+    const cacheDir = path.join(config.dataDir, 'image-cache');
+    const cachePath = path.join(cacheDir, `${cacheKey}.bin`);
+    try {
+      const stat = fs.statSync(cachePath);
+      if (stat.size > 1000) {
+        reply.header('Content-Type', 'image/jpeg');
+        reply.header('Cache-Control', 'public, max-age=604800, immutable');
+        return reply.send(fs.createReadStream(cachePath));
+      }
+    } catch {
+      // 没缓存，继续回源
+    }
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 12000);
@@ -1383,9 +1427,18 @@ ${uniqueid}
           reply.code(upstream.status || 502);
           return { error: '图片加载失败' };
         }
+        const buf = Buffer.from(await upstream.arrayBuffer());
         reply.header('Content-Type', upstream.headers.get('content-type') || 'image/jpeg');
         reply.header('Cache-Control', 'public, max-age=604800, immutable');
-        return reply.send(Readable.fromWeb(upstream.body as never));
+        if (buf.length > 1000) {
+          try {
+            fs.mkdirSync(cacheDir, { recursive: true });
+            fs.writeFileSync(cachePath, buf);
+          } catch {
+            // 缓存失败不影响返回
+          }
+        }
+        return reply.send(buf);
       } finally {
         clearTimeout(timeout);
       }
@@ -1396,17 +1449,14 @@ ${uniqueid}
   });
 
   // 视频流转发：支持 Range，可给浏览器 <video> 或外部播放器使用。
-  app.route({
-    method: ['GET', 'HEAD'],
-    url: '/api/play/:token',
-    handler: async (request: FastifyRequest, reply: FastifyReply) => {
-      const { token } = request.params as { token: string };
-      const target = verifyPlayToken(token);
-      reply.header('Access-Control-Allow-Origin', '*');
-      if (!target) {
-        reply.code(403);
-        return '播放链接无效或已过期';
-      }
+  type ProxyTarget = NonNullable<ReturnType<typeof verifyPlayToken>>;
+
+  async function proxyStream(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    target: ProxyTarget,
+    statKey: string,
+  ): Promise<unknown> {
       let host = '';
       try {
         host = new URL(target.url).hostname;
@@ -1437,14 +1487,14 @@ ${uniqueid}
       );
 
       // 记下这次播放的元信息，流结束时把平均/峰值速度落库。
-      const traffic = playTrafficEntry(token);
+      const traffic = playTrafficEntry(statKey);
       traffic.host = host;
       traffic.meta = target.meta;
       traffic.line = /video-play-hp/i.test(host) ? 'transcode' : 'original';
       reply.raw.on('close', () => {
-        saveTrafficSample(token);
+        saveTrafficSample(statKey);
         console.log(
-          `[play] 结束 ${host} bytes=${playTrafficEntry(token).bytes} saved=${playTrafficEntry(token).saved}${target.single ? ' single=1' : ''}`,
+          `[play] 结束 ${host} bytes=${playTrafficEntry(statKey).bytes} saved=${playTrafficEntry(statKey).saved}${target.single ? ' single=1' : ''}`,
         );
       });
 
@@ -1478,11 +1528,11 @@ ${uniqueid}
           // 12 路约 49Mbps，所以没必要从 4 慢慢爬；之后再按吞吐自适应到 16。
           ...(chunkMb >= 8 ? { concurrency: 12 } : {}),
           // 统计从 CDN 实际拉取的字节，前端换算成实时网速。
-          onBytes: (bytes) => addPlayBytes(token, bytes),
+          onBytes: (bytes) => addPlayBytes(statKey, bytes),
           // 并发数交给 openQuarkRangeStream 自适应（4~8 路），
           // 变化时同步给前端展示。
           onConcurrency: (value) => {
-            playTrafficEntry(token).concurrency = value;
+            playTrafficEntry(statKey).concurrency = value;
           },
         });
         if (parallel) {
@@ -1504,7 +1554,7 @@ ${uniqueid}
       try {
         // 走到这里说明是单连接拉流（HLS、小范围请求或并发失败回退）。
         // 必须走直连优先的上游请求：代理软件没开时，全局 fetch 会直接连不上。
-        playTrafficEntry(token).concurrency = 1;
+        playTrafficEntry(statKey).concurrency = 1;
         const upstreamFetch = isQuark ? quarkFetch : mediaFetch;
         if (skip) {
           // 单流路径也要把 Range 平移到真实偏移
@@ -1569,13 +1619,27 @@ ${uniqueid}
           upstream.body?.cancel().catch(() => {});
         });
         return reply.send(
-          countPlayBytes(Readable.fromWeb(upstream.body as never), token),
+          countPlayBytes(Readable.fromWeb(upstream.body as never), statKey),
         );
       } catch (error) {
         console.error(`[play] 上游拉流失败 ${host}：`, error);
         reply.code(502);
         return `上游拉流失败：${errorMessage(error)}`;
       }
+  }
+
+  app.route({
+    method: ['GET', 'HEAD'],
+    url: '/api/play/:token',
+    handler: async (request, reply) => {
+      const { token } = request.params as { token: string };
+      const target = verifyPlayToken(token);
+      reply.header('Access-Control-Allow-Origin', '*');
+      if (!target) {
+        reply.code(403);
+        return '播放链接无效或已过期';
+      }
+      return proxyStream(request, reply, target, token);
     },
   });
 

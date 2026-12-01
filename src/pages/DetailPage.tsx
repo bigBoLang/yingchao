@@ -207,7 +207,7 @@ export function DetailPage() {
                   onClick={() => exportBestRef.current()}
                 >
                   <FolderOpen size={14} />
-                  导出到媒体库
+                  导入到媒体库
                 </button>
               )}
               <span className="detail-views">

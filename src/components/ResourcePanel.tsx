@@ -152,11 +152,11 @@ export function ResourcePanel({
     toast.push('前几个资源都没有可播放的视频文件，换一个试试', 'info');
   };
 
-  // 导出最佳资源到媒体库：解析候选，写 .strm，不打开播放器
+  // 导入最佳资源到媒体库：解析候选，写 .strm，不打开播放器
   const exportFirstResource = async () => {
     const candidates = sorted.slice(0, 5);
     if (!candidates.length) return;
-    toast.push('正在导出最佳资源…', 'info');
+    toast.push('正在导入最佳资源…', 'info');
     for (const resource of candidates) {
       try {
         const result = await api<{ files: QuarkFile[]; error?: string }>(
@@ -186,7 +186,7 @@ export function ResourcePanel({
         continue;
       }
     }
-    toast.push('前几个资源都没有可播放的视频文件，无法导出', 'info');
+    toast.push('前几个资源都没有可播放的视频文件，无法导入', 'info');
   };
 
   const runSearch = async (force = true, cloudType: CloudType | 'all' = cloud) => {

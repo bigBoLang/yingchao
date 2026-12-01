@@ -4165,3 +4165,12 @@ h2 {
   background: rgba(240, 160, 60, 0.85);
   border-color: rgba(240, 160, 60, 1);
 }
+
+/* 触屏设备没有真正的 hover：避免第一次点击只触发悬停、第二次才跳详情 */
+@media (hover: none) {
+  .media-card:hover .media-card-hover,
+  .media-card:hover .media-card-quick-actions {
+    opacity: 0;
+    visibility: hidden;
+  }
+}
