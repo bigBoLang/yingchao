@@ -1,5 +1,5 @@
 import { Readable } from 'node:stream';
-import { quarkFetch as fetch } from './direct-fetch.js';
+import { rangeFetch as fetch } from './direct-fetch.js';
 
 // 夸克直链对单连接有明显限速。浏览器播放时通常只发一个大 Range 请求，
 // 这里把一个 Range 拆成多个小块并发拉取，再按顺序喂给播放器。
@@ -147,15 +147,14 @@ export async function openQuarkRangeStream(
     return response;
   }
 
-  // 单个分片的总耗时死线：按近期每连接均速的 3 倍耗时估算，
-  // 钳制在 [15s, 90s]。健康的慢连接（并发摊薄后单条 ~0.5MB/s、块约 30s）
-  // 不会误杀；而 CDN 偶发的坏路径连接（0.2MB/s 涓流+海量重传）会在
-  // 死线内被掐断，换一条新连接重试——这是「播放卡死」的头号元凶。
+  // 单个分片的总耗时死线：按近期每连接均速的 2 倍耗时估算，
+  // 钳制在 [10s, 60s]。健康的慢连接（并发摊薄后单条 ~0.5MB/s、块约 30s）
+  // 不会被误杀；而 CDN 坏路径连接（涓流+海量重传）会尽快被掐断换新连接。
   const chunkDeadlineMs = (expected: number): number => {
-    const floorBps = Math.max(recentPerConnBps / 3, 0.6 * 1024 * 1024);
+    const floorBps = Math.max(recentPerConnBps / 2, 0.4 * 1024 * 1024);
     // AbortSignal.timeout 只接受整数毫秒。
     const ms = Math.round((expected / floorBps) * 1000);
-    return Math.min(Math.max(ms, 15_000), 90_000);
+    return Math.min(Math.max(ms, 10_000), 60_000);
   };
 
   // 预取分片要「积极」把数据拉进内存：undici 的流有背压，
@@ -268,18 +267,23 @@ export async function openQuarkRangeStream(
     };
 
     // 工作槽位 = 正在消费的 1 块 + 预取的分片；按当前 limit 补齐。
-    const fill = () => {
+    // headPos（当前正要消费的块）不预取——它由消费端流式拉取，保证字节不断流。
+    const fill = (headPos: number) => {
       while (
         nextStart <= end &&
         pending.size < Math.max(1, limit - 1) &&
         pendingBytes < PREFETCH_BUDGET_BYTES
       ) {
+        if (nextStart === headPos) {
+          nextStart += chunkSize;
+          continue;
+        }
         schedule(nextStart);
         nextStart += chunkSize;
       }
     };
 
-    fill();
+    fill(firstStart + firstExpected);
 
     async function* chunks(): AsyncGenerator<Uint8Array> {
       let position = firstStart;
@@ -310,6 +314,50 @@ export async function openQuarkRangeStream(
         failedChunks = 0;
       };
 
+      // 流式队头：当前块边下边推，到多少推多少。这是「永不饿死播放器」的关键——
+      // 即使夸克把单连接限速到 0.4MB/s，播放器也一直有字节进账，
+      // 不会陷入「零字节饥饿 → 超时重连 → 再饥饿」的死循环。
+      // 中途被掐/断流时，从已收字节处换连接续传，绝不重复已喂出的数据。
+      async function* streamHead(
+        start: number,
+        chunkEnd: number,
+        expected: number,
+      ): AsyncGenerator<Uint8Array> {
+        let lastError: unknown;
+        let received = 0;
+        const attempts = Math.max(2, urls.length);
+        for (let attempt = 0; attempt < attempts; attempt++) {
+          const urlIndex = pickPrimary();
+          try {
+            const resp = await fetchChunk(urlIndex, start + received, chunkEnd);
+            const reader = resp.body?.getReader();
+            if (!reader) throw new Error('上游没有返回数据流');
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (!value || !value.length) continue;
+              received += value.length;
+              consumed += value.length;
+              fetchedInWindow += value.length;
+              options.onBytes?.(value.length);
+              yield value;
+            }
+            if (received !== expected) throw new Error('上游分段数据不完整');
+            return;
+          } catch (error) {
+            lastError = error;
+            failedChunks += 1;
+            console.error(
+              `[stream] 队头 ${start}+${received} 第 ${attempt + 1} 次尝试失败: ${(error as Error).message}`,
+            );
+            if (urls.length > 1) linkCooldown[urlIndex] = Date.now() + 60_000;
+            if (controller.signal.aborted) break;
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          }
+        }
+        throw lastError ?? new Error('队头拉流失败');
+      }
+
       try {
         // 首块边读边推：起播不等整块，512KB 一到就开始出画面。
         let firstReceived = 0;
@@ -329,17 +377,30 @@ export async function openQuarkRangeStream(
         position += firstExpected;
 
         while (position <= end) {
+          const chunkEnd = Math.min(position + chunkSize - 1, end);
+          const expected = chunkEnd - position + 1;
           const promise = pending.get(position);
-          if (!promise) throw new Error('缺少分段数据');
-          const buffer = await promise;
-          pending.delete(position);
-          pendingBytes -= buffer.length;
-          yield buffer;
-          position += buffer.length;
-          consumed += buffer.length;
+          if (promise) {
+            try {
+              const buffer = await promise;
+              pending.delete(position);
+              pendingBytes -= expected;
+              yield buffer;
+            } catch {
+              // 预取分片失败（超时/被掐）：清掉后走流式队头兜底，
+              // 不再让整条流直接挂掉。
+              pending.delete(position);
+              pendingBytes -= expected;
+              yield* streamHead(position, chunkEnd, expected);
+            }
+          } else {
+            yield* streamHead(position, chunkEnd, expected);
+          }
+          position += expected;
+          consumed += expected;
           // 消费完一块后顺带做一次自适应，并补满工作槽位。
           adapt();
-          fill();
+          fill(position);
         }
       } finally {
         cleanup();

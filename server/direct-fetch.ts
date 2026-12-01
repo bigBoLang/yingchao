@@ -9,6 +9,11 @@ import { getSetting } from './db.js';
 export type NetworkMode = 'auto' | 'proxy' | 'direct';
 
 const directAgent = new Agent({ keepAliveTimeout: 30_000 });
+// 播放分片专用连接池：keep-alive 只留 4 秒。
+// CDN 偶发会把连接挂成「僵尸」（TCP 建立但不回数据），长 keep-alive 会
+// 一直复用这种死连接，让后续分片全部排队等死（表现为播放零字节卡死）；
+// 短 keep-alive 让闲置/坏连接尽快被丢弃，每次分片大概率拿到新鲜连接。
+const rangeAgent = new Agent({ keepAliveTimeout: 4_000, keepAliveMaxTimeout: 8_000 });
 // 代理探活结果缓存：代理软件开关后最多 10 秒生效，避免每个请求都做一次 TCP 连接。
 const PROXY_PROBE_TTL_MS = 10_000;
 const PROXY_PROBE_TIMEOUT_MS = 1200;
@@ -153,4 +158,28 @@ export function mediaFetch(
   init?: RequestInit,
 ): Promise<Response> {
   return fetchWithMode(input, init, 'auto');
+}
+
+/** 播放分片拉流：同 mediaFetch 策略，但用短 keep-alive 专用连接池。 */
+export async function rangeFetch(
+  input: string | URL | Request,
+  init?: RequestInit,
+): Promise<Response> {
+  const viaAgent = () =>
+    undiciFetch(
+      input as never,
+      Object.assign({}, init, { dispatcher: rangeAgent }) as never,
+    ) as unknown as Promise<Response>;
+  const mode = getNetworkMode();
+  if (!hasProxyEnv() || mode === 'direct') return viaAgent();
+
+  const externalAbort = init?.signal;
+  const aborted = () => Boolean(externalAbort?.aborted);
+  // auto：直连优先，失败再走代理兜底。
+  try {
+    return await viaAgent();
+  } catch (error) {
+    if (aborted()) throw error;
+    return globalThis.fetch(input as never, init as never) as unknown as Promise<Response>;
+  }
 }

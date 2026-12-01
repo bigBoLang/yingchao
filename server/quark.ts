@@ -837,10 +837,11 @@ export async function resolveQuarkFileDownload(options: {
   }
   // PC 直链和 TV 下载直链指向同一个文件的同一段原始字节（可用 MD5 校验），
   // 所以原画线路可以多条链一起拉分片，把单账号的带宽叠加起来。
-  // PC 直链多解析一条：不同 CDN 入口轮流分片，避开单 URL 的并发限制。
+  // PC 直链多解析几条：不同 CDN 入口轮流分片，避开单 URL 的并发限制。
+  // 16 路并发分摊到 4 条入口，每条只扛 4 路。
   let pcUrls: string[] = [];
   try {
-    pcUrls = await getDownloadUrls(saved.fid, cookie, 2);
+    pcUrls = await getDownloadUrls(saved.fid, cookie, 4);
   } catch (error) {
     if (!tvUrl) throw error;
   }
@@ -851,9 +852,7 @@ export async function resolveQuarkFileDownload(options: {
   const alts =
     line === 'original'
       ? [tvUrl, ...pcUrls.slice(1)].filter((item, index, list) => item && item !== directUrl && list.indexOf(item) === index)
-      : pcUrls.length > 1
-        ? [pcUrls[1]]
-        : [];
+      : pcUrls.slice(1);
   // 只在原画线路上做伪头修正：转码流是另一套字节，不能套用。
   const skipBytes = line === 'original' ? await detectFakePrefix(directUrl, cookie) : 0;
   playUrlCache.set(playKey, {
