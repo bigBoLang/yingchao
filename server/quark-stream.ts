@@ -33,6 +33,8 @@ interface OpenQuarkRangeStreamOptions {
   url: string;
   /** 备用直链（同内容）：分片会轮流分给它们，用来叠加两条 CDN 的带宽。 */
   urls?: string[];
+  /** 跳过文件头部的伪装字节（比如资源站给 MKV 前面加 8 字节 PNG 头）。 */
+  skipBytes?: number;
   headers: Record<string, string>;
   range?: string;
   signal: AbortSignal;
@@ -77,6 +79,7 @@ export async function openQuarkRangeStream(
   if (!parsed) return null;
 
   const chunkSize = Math.max(1, options.chunkSize || DEFAULT_CHUNK_SIZE);
+  const skip = Math.max(0, options.skipBytes || 0);
   // 默认自适应；显式 adaptive=false 时用固定并发（压测用）。
   const fixedConcurrency = options.adaptive === false;
   let limit = fixedConcurrency
@@ -108,7 +111,7 @@ export async function openQuarkRangeStream(
     const response = await fetch(url, {
       headers: {
         ...options.headers,
-        Range: `bytes=${start}-${end}`,
+        Range: `bytes=${start + skip}-${end + skip}`,
         // 避免 CDN 对视频做压缩后导致 Range 长度对不上。
         'Accept-Encoding': 'identity',
       },
@@ -147,7 +150,8 @@ export async function openQuarkRangeStream(
       firstStart + firstSize - 1,
     );
     const firstResponse = await fetchChunk(urls[0], firstStart, firstEnd);
-    const total = parseTotal(firstResponse.headers.get('content-range'));
+    const upstreamTotal = parseTotal(firstResponse.headers.get('content-range'));
+    const total = upstreamTotal ? upstreamTotal - skip : null;
     if (!total || firstStart >= total) {
       await firstResponse.body?.cancel().catch(() => {});
       cleanup();

@@ -1,6 +1,6 @@
 {
   "name": "yingchao",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "type": "module",
   "description": "影巢 · 豆瓣影视元数据 + 可插拔网盘资源检索",
@@ -13,7 +13,9 @@
     "build:server": "tsup server/index.ts --format esm --platform node --target node22 --out-dir dist-server --clean --sourcemap --external better-sqlite3",
     "start": "node -r dotenv/config dist-server/index.js",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json",
-    "rescore": "tsx scripts/recompute-match-scores.ts"
+    "rescore": "tsx scripts/recompute-match-scores.ts",
+    "test": "tsx --test tests/*.test.ts",
+    "test:watch": "tsx --test --watch tests/*.test.ts"
   },
   "dependencies": {
     "@fastify/cookie": "^11.1.3",

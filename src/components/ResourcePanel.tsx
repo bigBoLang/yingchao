@@ -27,6 +27,8 @@ import { ResourceCard } from './ResourceCard';
 import { EmptyState, LoadingBlock } from './EmptyState';
 import { CLOUD_LABELS, relativeTime } from '../lib/format';
 
+const VIDEO_NAME = /\.(mp4|mkv|avi|mov|m4v|ts|m2ts|webm|flv|wmv|rmvb|rm|iso)$/i;
+
 const CLOUD_FILTERS: Array<{ value: CloudType | 'all'; label: string }> = [
   { value: 'all', label: '全部' },
   { value: 'quark', label: '夸克' },
@@ -46,6 +48,13 @@ const STATUS_RANK: Record<Resource['status'], number> = {
 };
 
 // 资源标题里通常带着画质和字幕信息：把「高画质 + 双语/中文字幕」排到前面。
+// 从真实解析结果提取最大视频文件
+function biggestVideo(files: QuarkFile[]): QuarkFile | null {
+  const videos = files.filter((item) => !item.isDir && /.(mp4|mkv|avi|mov|m4v|ts|m2ts|webm|flv|wmv|rmvb|rm|iso)$/i.test(item.name));
+  if (!videos.length) return null;
+  return videos.reduce((max, item) => ((item.size || 0) > (max.size || 0) ? item : max), videos[0]);
+}
+
 function qualityScore(text: string): number {
   if (/4k|2160p|uhd|remux|原盘/i.test(text)) return 3;
   if (/1080p|bluray|blu-ray|蓝光|bdrip/i.test(text)) return 2;
@@ -94,6 +103,7 @@ export function ResourcePanel({
   shouldSearch,
   onOpenPlayer,
   bindPlayFirst,
+  bindExportFirst,
 }: {
   subject: Subject;
   initialResources: Resource[];
@@ -102,6 +112,7 @@ export function ResourcePanel({
   shouldSearch: boolean;
   onOpenPlayer: (resource: Resource, files: QuarkFile[]) => void;
   bindPlayFirst: (fn: () => void) => void;
+  bindExportFirst: (fn: () => void) => void;
 }) {
   const toast = useToast();
   const [resources, setResources] = useState<Resource[]>(initialResources);
@@ -113,28 +124,69 @@ export function ResourcePanel({
     statsFromResources(initialResources),
   );
   const [lastSearchedAt, setLastSearchedAt] = useState(initialSearchState.lastSearchedAt);
+  const [resolvedFiles, setResolvedFiles] = useState<Record<string, QuarkFile[]>>({});
   const [expanded, setExpanded] = useState(false);
   const autoStarted = useRef(false);
 
+  // 依次尝试前几个资源：分享里可能只有压缩包/失效文件，跳过后继续找真正带视频的
   const playFirstResource = async () => {
-    const first = sorted[0];
-    if (!first) return;
+    const candidates = sorted.slice(0, 5);
+    if (!candidates.length) return;
     toast.push('正在解析最佳资源…', 'info');
-    try {
-      const result = await api<{ files: QuarkFile[]; error?: string; message?: string }>(
-        `/api/resources/${first.id}/resolve`,
-        { method: 'POST' }
-      );
-      if (result.error) throw new Error(result.error);
-      if (!result.files?.length) {
-        toast.push(result.message || '没有解析到视频文件', 'info');
+    for (const resource of candidates) {
+      try {
+        const result = await api<{ files: QuarkFile[]; error?: string; message?: string }>(
+          `/api/resources/${resource.id}/resolve`,
+          { method: 'POST' },
+        );
+        if (result.error) continue;
+        const files = (result.files || []).filter((item) => !item.isDir && VIDEO_NAME.test(item.name));
+        if (!files.length) continue;
+        onOpenPlayer(resource, files);
+        toast.push('已打开播放器', 'success');
         return;
+      } catch {
+        continue;
       }
-      onOpenPlayer(first, result.files);
-      toast.push('已打开播放器', 'success');
-    } catch (error) {
-      toast.push(error instanceof Error ? error.message : '解析失败', 'error');
     }
+    toast.push('前几个资源都没有可播放的视频文件，换一个试试', 'info');
+  };
+
+  // 导出最佳资源到媒体库：解析候选，写 .strm，不打开播放器
+  const exportFirstResource = async () => {
+    const candidates = sorted.slice(0, 5);
+    if (!candidates.length) return;
+    toast.push('正在导出最佳资源…', 'info');
+    for (const resource of candidates) {
+      try {
+        const result = await api<{ files: QuarkFile[]; error?: string }>(
+          `/api/resources/${resource.id}/resolve`,
+          { method: 'POST' },
+        );
+        if (result.error) continue;
+        const files = (result.files || []).filter((item) => !item.isDir && VIDEO_NAME.test(item.name));
+        if (!files.length) continue;
+        const video = files.reduce((max, item) => ((item.size || 0) > (max.size || 0) ? item : max), files[0]);
+        const exported = await api<{ ok?: boolean; path?: string; error?: string }>('/api/strm/export', {
+          method: 'POST',
+          body: JSON.stringify({
+            resourceId: resource.id,
+            fid: video.fid,
+            name: video.name,
+            size: video.size,
+            title: subject.title,
+            year: resource.year,
+            mediaType: subject.type || resource.mediaType,
+          }),
+        });
+        if (exported.error) throw new Error(exported.error);
+        toast.push(`已写入媒体库：${exported.path || ''}${(exported as any).embyRefreshed ? '，Emby 已刷新' : ''}`, 'success');
+        return;
+      } catch {
+        continue;
+      }
+    }
+    toast.push('前几个资源都没有可播放的视频文件，无法导出', 'info');
   };
 
   const runSearch = async (force = true, cloudType: CloudType | 'all' = cloud) => {
@@ -161,6 +213,9 @@ export function ResourcePanel({
       } else {
         toast.push(`检索完成，共 ${result.resources.length} 条缓存资源`, 'success');
       }
+      if (result.enriching) {
+        toast.push('结果偏少，备用源正在后台补充，稍后刷新可见', 'info');
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -184,23 +239,67 @@ export function ResourcePanel({
     [resources, cloud],
   );
 
-  const sorted = useMemo(() => {
-    return [...filtered].sort((a, b) => {
-      // 画质和字幕优先：4K/蓝光原盘、带双语或中文字幕的资源排前面。
-      const rankDiff = resourceRank(b) - resourceRank(a);
-      if (rankDiff !== 0) return rankDiff;
-      const statusDiff = STATUS_RANK[a.status] - STATUS_RANK[b.status];
-      if (statusDiff !== 0) return statusDiff;
-      if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
-      return b.lastSeenAt - a.lastSeenAt;
-    });
+  // 后台批量解析，拿到真实文件后驱动排序。用本地缓存，不重复打网盘。
+  useEffect(() => {
+    let cancelled = false;
+    const queue = filtered.filter((resource) => !resolvedFiles[resource.id]);
+    let index = 0;
+    const worker = async () => {
+      while (!cancelled && index < queue.length) {
+        const resource = queue[index++];
+        try {
+          const result = await api<{ files: QuarkFile[] }>(`/api/resources/${resource.id}/resolve`, {
+            method: 'POST',
+          });
+          if (!cancelled && result.files) {
+            setResolvedFiles((current) => ({ ...current, [resource.id]: result.files }));
+          }
+        } catch {
+          // 单条解析失败不阻塞其它
+        }
+      }
+    };
+    if (queue.length) {
+      void worker();
+      void worker();
+      void worker();
+    }
+    return undefined;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filtered]);
+
+  const sorted = useMemo(() => {
+    const scoreOf = (resource: Resource) => {
+      const files = resolvedFiles[resource.id] || [];
+      const video = biggestVideo(files);
+      // 有真实视频的优先，体积大的优先；没有解析结果的退回标题评分
+      return {
+        hasVideo: video ? 1 : 0,
+        size: video ? video.size || 0 : 0,
+        titleRank: resourceRank(resource),
+        status: STATUS_RANK[resource.status],
+        match: resource.matchScore,
+        last: resource.lastSeenAt,
+      };
+    };
+    return [...filtered].sort((a, b) => {
+      const sa = scoreOf(a);
+      const sb = scoreOf(b);
+      if (sa.hasVideo !== sb.hasVideo) return sb.hasVideo - sa.hasVideo;
+      if (sa.hasVideo && sb.hasVideo && sa.size !== sb.size) return sb.size - sa.size;
+      if (sa.titleRank !== sb.titleRank) return sb.titleRank - sa.titleRank;
+      if (sa.status !== sb.status) return sa.status - sb.status;
+      if (sb.match !== sa.match) return sb.match - sa.match;
+      return sb.last - sa.last;
+    });
+  }, [filtered, resolvedFiles]);
 
   const visibleResources = expanded ? sorted : sorted.slice(0, 5);
 
   // 顶部「播放最佳资源」按钮复用这里的同一套选择与解析逻辑
   useEffect(() => {
     bindPlayFirst(playFirstResource);
+    bindExportFirst(exportFirstResource);
   });
 
   useEffect(() => {

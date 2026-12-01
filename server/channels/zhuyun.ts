@@ -309,7 +309,7 @@ export async function searchZhuyun(
 
   for (const item of localItems) {
     const title = item.title || query.title;
-    const score = titleMatchScore(query.title, title);
+    const score = titleMatchScore(query.title, title, query.year);
     push(
       normalizeLink({
         title,
@@ -328,7 +328,7 @@ export async function searchZhuyun(
   const remaining = Math.max(0, maxDecode - links.length);
   const ranked = remaining
     ? webItems
-        .map((item) => ({ item, score: titleMatchScore(query.title, item.title || '') }))
+        .map((item) => ({ item, score: titleMatchScore(query.title, item.title || '', query.year) }))
         .sort((a, b) => b.score - a.score)
         .slice(0, remaining)
     : [];

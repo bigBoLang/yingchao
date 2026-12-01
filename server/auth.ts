@@ -9,6 +9,8 @@ const PUBLIC_PATHS = [
   '/api/health',
   '/api/play/',
   '/api/play-stats/',
+  // 长期播放地址本身带 HMAC 签名，Emby 走 127.0.0.1 取流时不该再要 Basic 认证
+  '/api/stream/',
   '/api/image',
   '/tvbox/',
 ];

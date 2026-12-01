@@ -11,7 +11,7 @@ import { searchHttp, testHttp } from './http.js';
 import { searchQuarkPanSo, testQuarkPanSo } from './quarkpanso.js';
 import { searchYunso, testYunso } from './yunso.js';
 import { searchPanws, testPanws } from './panws.js';
-import { titleMatchScore, urlKeyFor } from './shared.js';
+import { canonicalizeUrl, titleMatchScore, urlKeyFor } from './shared.js';
 
 async function dispatch(
   query: SearchQuery,
@@ -90,7 +90,9 @@ export function dedupeLinks(
   const map = new Map<string, { link: NormalizedLink; score: number }>();
   for (const result of results) {
     for (const link of result.links) {
-      const key = urlKeyFor(link.url, link.password);
+      // 去重按「分享地址」而不是「地址+密码」：同一个分享有的源给密码、有的不给，
+      // 带密码的那份会被保留下来，不该因此变成两条。
+      const key = canonicalizeUrl(link.url) || urlKeyFor(link.url, link.password);
       const rawScore = (link.raw as { matchScore?: number } | undefined)?.matchScore;
       const score =
         typeof rawScore === 'number' && rawScore > 0
@@ -277,6 +279,14 @@ export const CHANNEL_PRESETS = [
       minIntervalMs: 60000,
       playableCloudTypes: ['quark'],
     },
+  },
+  {
+    type: 'pansou',
+    name: 'PanSou 公共节点（备用源）',
+    baseUrl: 'https://so.252035.xyz',
+    description:
+      '社区公开的 PanSou 节点，索引了大量 TG 频道和插件源。冷查询通常要 5–15 秒，所以只在首选渠道结果不足时后台补充，不拖慢详情页。注意：检索词会发送到该第三方节点。',
+    config: { timeoutMs: 20000, fallbackOnly: true, playableCloudTypes: ['quark', 'mobile'] },
   },
   {
     type: 'http',

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   CheckCircle2,
   Copy,
+  Database,
   ExternalLink,
   Loader2,
   Play,
@@ -20,6 +21,26 @@ import {
 } from '../lib/format';
 
 const DIRECT_VIDEO = /^https?:\/\/.+\.(mp4|mkv|mov|m4v|webm|ts|flv|avi|m3u8)(\?|$)/i;
+// 分享里常见的 .zip/.exe/.txt 都不是视频，不能拿去喂播放器
+const VIDEO_NAME = /\.(mp4|mkv|avi|mov|m4v|ts|m2ts|webm|flv|wmv|rmvb|rm|iso)$/i;
+
+// 从标题里提取画质/编码信息，不用额外请求
+const QUALITY_RULES: Array<{ label: string; test: RegExp }> = [
+  { label: '4K', test: /(^|[^0-9])(2160p|4k|uhd)([^0-9]|$)/i },
+  { label: '1080p', test: /1080p/i },
+  { label: '720p', test: /720p/i },
+  { label: 'HDR10', test: /hdr10/i },
+  { label: '杜比视界', test: /(dovi|dolby.?vision|杜比视界)/i },
+  { label: 'HDR', test: /(?<!10)hdr/i },
+  { label: 'H.265', test: /(h\.?265|hevc|x265)/i },
+  { label: 'H.264', test: /(h\.?264|avc|x264)/i },
+  { label: '杜比全景声', test: /(atmos|杜比全景)/i },
+  { label: 'DTS-HD', test: /dts-?hd/i },
+  { label: 'REMUX', test: /remux/i },
+  { label: 'WEB-DL', test: /web-?dl/i },
+  { label: '蓝光', test: /(bluray|blu-ray|蓝光|原盘)/i },
+  { label: '60fps', test: /60fps/i },
+];
 
 export function ResourceCard({
   resource,
@@ -32,6 +53,8 @@ export function ResourceCard({
 }) {
   const toast = useToast();
   const [resolving, setResolving] = useState(false);
+  const [fileList, setFileList] = useState<QuarkFile[] | null>(null);
+  const [loadingFiles, setLoadingFiles] = useState(false);
   const [checking, setChecking] = useState(false);
   const status = STATUS_META[resource.status] || STATUS_META.unknown;
   const cloudLabel = CLOUD_LABELS[resource.cloudType] || resource.cloudType;
@@ -50,6 +73,33 @@ export function ResourceCard({
     }
   };
 
+  const tags = (() => {
+    const text = `${resource.title || ''} ${resource.note || ''}`;
+    return QUALITY_RULES.filter((rule) => rule.test.test(text)).map((rule) => rule.label);
+  })();
+
+  const loadFiles = async () => {
+    if (fileList) {
+      setFileList(null);
+      return;
+    }
+    setLoadingFiles(true);
+    try {
+      const result = await api<ResolveResponse>(`/api/resources/${resource.id}/resolve`, {
+        method: 'POST',
+      });
+      if (result.error) throw new Error(result.error);
+      setFileList(result.files || []);
+      if (!(result.files || []).length) {
+        toast.push(result.message || '这个分享里没有视频文件', 'info');
+      }
+    } catch (error) {
+      toast.push(error instanceof Error ? error.message : '读取文件失败', 'error');
+    } finally {
+      setLoadingFiles(false);
+    }
+  };
+
   const resolve = async () => {
     setResolving(true);
     try {
@@ -57,11 +107,15 @@ export function ResourceCard({
         method: 'POST',
       });
       if (result.error) throw new Error(result.error);
-      if (!result.files?.length) {
-        toast.push(result.message || '没有解析到视频文件', 'info');
+      const videos = (result.files || []).filter((item) => !item.isDir && VIDEO_NAME.test(item.name));
+      if (!videos.length) {
+        toast.push(
+          result.message || '这个分享里没有视频文件（可能只有压缩包或链接文件）',
+          'info',
+        );
         return;
       }
-      onResolved(resource, result.files);
+      onResolved(resource, videos);
     } catch (error) {
       toast.push(error instanceof Error ? error.message : '解析失败', 'error');
     } finally {
@@ -107,6 +161,16 @@ export function ResourceCard({
           {resource.title || resource.query || '未命名资源'}
         </h3>
 
+        {tags.length ? (
+          <div className="resource-tags">
+            {tags.map((tag) => (
+              <span key={tag} className="quality-chip">
+                {tag}
+              </span>
+            ))}
+          </div>
+        ) : null}
+
         <div className="resource-meta">
           {resource.note ? <span className="resource-note">{resource.note}</span> : null}
           {resource.datetime ? <span>{resource.datetime}</span> : null}
@@ -133,6 +197,12 @@ export function ResourceCard({
             <ExternalLink size={15} />
             打开链接
           </a>
+          {isPlayableShare ? (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void loadFiles()} disabled={loadingFiles}>
+              {loadingFiles ? <Loader2 size={15} className="spin" /> : <Database size={15} />}
+              {fileList ? '收起文件' : '查看文件'}
+            </button>
+          ) : null}
           <button type="button" className="btn btn-ghost btn-sm" onClick={copy}>
             <Copy size={15} />
             复制
@@ -154,6 +224,28 @@ export function ResourceCard({
             </span>
           ) : null}
         </div>
+
+        {fileList ? (
+          <div className="resource-files">
+            {fileList.length === 0 ? (
+              <span className="resource-note">这个分享里没有视频文件</span>
+            ) : (
+              fileList.map((item) => (
+                <div key={item.fid || item.name} className="resource-file-row">
+                  <span className="resource-file-name" title={item.name}>
+                    {item.name}
+                  </span>
+                  <span className="resource-file-format">
+                    {(item.name.split('.').pop() || '').toUpperCase()}
+                  </span>
+                  <span className="resource-file-size">
+                    {(item as QuarkFile & { sizeLabel?: string }).sizeLabel || ''}
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
+        ) : null}
       </div>
     </article>
   );

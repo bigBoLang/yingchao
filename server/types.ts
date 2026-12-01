@@ -121,6 +121,10 @@ export interface Resource {
   lastSeenAt: number;
   failCount: number;
   matchScore: number;
+  /** 最近一次解析出的文件列表（JSON 字符串），供排序/展示用 */
+  directJson: string;
+  /** 上次解析成功时间戳 */
+  directAt: number;
 }
 
 export interface ChannelSearchResult {
@@ -139,6 +143,8 @@ export interface SearchResponse {
   channelStats: ResourceChannelStat[];
   cached: boolean;
   searchedAt: number;
+  /** 本次结果偏少，备用源正在后台补充；刷新后可见。 */
+  enriching?: boolean;
 }
 
 export interface ResourceChannelStat {

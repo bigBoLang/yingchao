@@ -271,6 +271,8 @@ export function rowToResource(row: Record<string, unknown>): Resource {
     lastSeenAt: Number(row.last_seen_at || 0),
     failCount: Number(row.fail_count || 0),
     matchScore: Number(row.match_score || 0),
+    directJson: String(row.direct_json || ''),
+    directAt: Number(row.direct_at || 0),
   };
 }
 
@@ -1457,4 +1459,13 @@ export function updateUserPassword(userId: string, newPassword: string): boolean
 export function countUsers(): number {
   const row = db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number };
   return row.cnt;
+}
+
+export function setResourceDirect(id: string, files: unknown, message = ''): void {
+  db.prepare(
+    'UPDATE resources SET direct_json = ?, direct_at = ? WHERE id = ?',
+  ).run(JSON.stringify(files ?? []), now(), id);
+  if (message) {
+    db.prepare('UPDATE resources SET status_message = ? WHERE id = ?').run(message, id);
+  }
 }

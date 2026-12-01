@@ -51,6 +51,33 @@ npm start              # http://localhost:8787
 > 人机校验，结果可能时多时少；影巢会自动跳过暂时不可用的渠道，不影响其它来源。
 > Telegram 频道需要 PanSou 能访问 `t.me`（通常要开代理）；腾讯 QQ 频道需要
 > PanSou 启用 `qqpd` 插件，并在 `http://localhost:8888/qqpd/<hash>` 扫码登录、配置频道。
+>
+> 渠道配置里加 `"fallbackOnly": true`（或直接添加预设「PanSou 公共节点（备用源）」）后，
+> 该渠道只在首选渠道结果少于 10 条时于**后台**补充并写库，不占用当前请求的等待时间，
+> 用户刷新详情页即可看到。社区公共节点 `https://so.252035.xyz` 索引了大量 TG 频道，
+> 冷查询需要 5–15 秒，因此默认就按这种方式使用；检索词会发送到该第三方节点。
+
+### 测试
+
+```bash
+npm test            # 跑一遍全部用例（2 秒左右，不联网）
+npm run test:watch  # 改代码时持续跑
+npm run typecheck   # 类型检查（含测试文件）
+```
+
+用例覆盖检索主流程，改完代码建议至少跑一次 `npm test`：
+
+| 文件 | 覆盖内容 |
+| --- | --- |
+| `tests/scoring.test.ts` | 标题相关度：续集 / 季数 / 年份 / 画质词，防止《流浪地球》把《流浪地球2》当成同一部 |
+| `tests/links.test.ts` | 链接规范化与去重键：夸克、百度、阿里、UC、移动云盘 hash 链接、磁力 |
+| `tests/dedupe.test.ts` | 多渠道路径合并、保留信息更完整的一份、渠道自带评分优先 |
+| `tests/channels-pansou.test.ts` | PanSou 返回解析（`merged_by_type` 与 `results` 两种结构）、类型过滤、超时/报错 |
+| `tests/channels-panws.test.ts` | 盘万搜 HTML 卡片解析，站点改版时会第一时间失败 |
+| `tests/search-service.test.ts` | 检索主流程集成：相关度入库、缓存命中、备用源后台补充、渠道失败隔离 |
+
+测试会自动使用临时数据目录，不会碰 `~/Library/Application Support/yingchao/data`；
+本地 HTTP 服务扮演上游通道，所以断网也能跑。
 
 ### 局域网 / 公网访问
 
@@ -91,6 +118,19 @@ cloudflared tunnel --url http://localhost:8787
 - 播放地址有效期 6 小时，过期重新进详情即可刷新
 
 > **注意**：播放流量会经过影巢所在机器。夸克播放需要先在「设置」中配置夸克 Cookie；局域网内使用速度最快，走 Cloudflare 隧道时速度受上传带宽限制，建议电视端与影巢同一局域网，或把影巢部署在可直连的机器上。
+
+## 📥 导出到 Emby / 爆米花
+
+详情页的资源卡片上有「导出到媒体库」按钮，把网盘里的视频写成一个极小的 `.strm` 文件（只是指向影巢的播放地址，不占磁盘），Emby / Jellyfin / 爆米花扫到后即可像本地文件一样播放：
+
+- **电影**：自动挑选该条目下「真实文件最大」的那个资源导出，同目录生成 `movie.nfo` 和 `poster.jpg`，不依赖 Emby 联网刮削
+- **剧集**：点卡片上的「整部导入」，自动选一个视频数量最多的分享，按文件名解析 `SxxExx` / `第N季第N集` 分季，写成 `剧集/<剧名>/Season N/<剧名>.S01E01.strm`
+- **自动刷新**：导出后调用 Emby API 只刷新目标媒体库，不用手动「扫描媒体库」，爆米花很快就能看到新条目
+
+> Emby 默认使用自签证书，影巢对 Emby 请求默认放行；如需严格校验证书，设置 `EMBY_INSECURE=0`。
+> 导出目录必须和 Emby 媒体库指向同一个路径（同一台机器或已挂载的共享目录）。
+
+![export](docs/screenshots/detail-resources.jpg)
 
 ## 📸 界面预览
 
@@ -133,6 +173,10 @@ cloudflared tunnel --url http://localhost:8787
 | `ALLOW_PRIVATE_HOSTS` | 允许自定义渠道/视频直链访问内网地址（默认 `false`） |
 | `HISTORY_REFRESH_HOURS` | 播放记录相关作品的资源刷新与优先巡检间隔（默认 6 小时） |
 | `QUARK_SPACE_THRESHOLD` | 网盘占用超过该比例时，转存前清理播放缓存目录（默认 0.7） |
+| `STRM_DIR` | 导出到媒体库的根目录（默认 `~/Movies/CineNest`） |
+| `EMBY_URL` / `EMBY_TOKEN` | Emby 地址与 API Key，配置后导出会自动刷新媒体库 |
+| `EMBY_LIBRARY_NAME` | 要刷新的 Emby 媒体库名称（默认 `影巢`） |
+| `EMBY_INSECURE` | Emby 自签证书放行（默认 `1`，设为 `0` 则严格校验） |
 
 > **关于移动云盘资源**：公开索引里 139 分享远少于夸克，PanSou 的 TG 频道里不少 139 链接是多人有声剧，会被相关性过滤掉。
 > 影巢已内置「移动云盘（全源聚合）」「移动云盘（PanSou TG）」「移动云盘（QQ 频道）」三个渠道，

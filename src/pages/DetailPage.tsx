@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
+  FolderOpen,
   Film,
   HardDrive,
   Play,
@@ -31,6 +32,7 @@ export function DetailPage() {
   const [expanded, setExpanded] = useState(false);
   const [player, setPlayer] = useState<{ resource: Resource; files: QuarkFile[] } | null>(null);
   const playBestRef = useRef<() => void>(() => {});
+  const exportBestRef = useRef<() => void>(() => {});
 
   const { data, loading, error, reload } = useApi<SubjectBundle>(
     () => api(`/api/subjects/${id}${type ? `?type=${type}` : ''}`),
@@ -198,6 +200,16 @@ export function DetailPage() {
                   播放最佳资源
                 </button>
               )}
+              {data.resources.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => exportBestRef.current()}
+                >
+                  <FolderOpen size={14} />
+                  导出到媒体库
+                </button>
+              )}
               <span className="detail-views">
                 <Film size={14} />
                 {formatCount(subject.views || 0)} 次浏览
@@ -216,6 +228,9 @@ export function DetailPage() {
           onOpenPlayer={(resource, files) => setPlayer({ resource, files })}
           bindPlayFirst={(fn) => {
             playBestRef.current = fn;
+          }}
+          bindExportFirst={(fn) => {
+            exportBestRef.current = fn;
           }}
         />
 

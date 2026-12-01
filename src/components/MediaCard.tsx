@@ -1,11 +1,47 @@
 import { Link } from 'react-router-dom';
-import { HardDrive, Play } from 'lucide-react';
+import { Download, FolderOpen, HardDrive, Play } from 'lucide-react';
+import { api } from '../api';
+import { useToast } from './Toast';
 import type { Subject } from '../types';
 import { PosterImage } from './PosterImage';
 import { Rating } from './Rating';
 import { typeLabel } from '../lib/format';
 
 export function MediaCard({ subject, eager = false }: { subject: Subject; eager?: boolean }) {
+  const toast = useToast();
+
+  const exportMovie = async (event: React.MouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    toast.push('正在导入最佳资源…', 'info');
+    try {
+      const result = await api<{ ok?: boolean; path?: string; error?: string }>('/api/strm/export-best', {
+        method: 'POST',
+        body: JSON.stringify({ subjectId: subject.id }),
+      });
+      if (result.error) throw new Error(result.error);
+      toast.push(`已导入：${result.path || ''}${(result as any).embyRefreshed ? '，Emby 已刷新' : ''}`, 'success');
+    } catch (error) {
+      toast.push(error instanceof Error ? error.message : '导入失败', 'error');
+    }
+  };
+
+  const exportSeries = async (event: React.MouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    toast.push('正在导入整部剧集…', 'info');
+    try {
+      const result = await api<{ ok?: boolean; count?: number; error?: string }>('/api/strm/export-series', {
+        method: 'POST',
+        body: JSON.stringify({ subjectId: subject.id, title: subject.title }),
+      });
+      if (result.error) throw new Error(result.error);
+      toast.push(`已导入 ${result.count || 0} 集到媒体库${(result as any).embyRefreshed ? '，Emby 已刷新' : ''}`, 'success');
+    } catch (error) {
+      toast.push(error instanceof Error ? error.message : '导入失败', 'error');
+    }
+  };
+
   return (
     <Link to={`/subject/${subject.id}?type=${subject.type}`} className="media-card">
       <div className="media-card-poster">
@@ -25,6 +61,28 @@ export function MediaCard({ subject, eager = false }: { subject: Subject; eager?
             <Play size={18} fill="currentColor" />
           </span>
           <span>查看资源</span>
+        </div>
+        <div className="media-card-quick-actions">
+          {subject.type === 'tv' ? (
+            <button
+              type="button"
+              className="media-quick-btn"
+              title="整部导入媒体库"
+              onClick={exportSeries}
+            >
+              <Download size={14} />
+              整部导入
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="media-quick-btn"
+            title="导入最佳资源"
+            onClick={subject.type === 'tv' ? undefined : exportMovie}
+          >
+            <FolderOpen size={14} />
+            {subject.type === 'tv' ? '导入' : '导入最佳资源'}
+          </button>
         </div>
       </div>
       <div className="media-card-body">

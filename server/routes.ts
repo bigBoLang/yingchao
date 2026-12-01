@@ -19,6 +19,7 @@ import {
   getRuntimeSettings,
   getSetting,
   getStats,
+  getSubject,
   getUserById,
   listChannels,
   listCollections,
@@ -26,13 +27,16 @@ import {
   listPlayHistory,
   listSpeedSamples,
   listSubjects,
+  listResourcesForSubject,
   now,
   recoverStaleJobs,
   savePlayHistory,
   saveSpeedSample,
+  setResourceDirect,
   setSetting,
   summarizeSpeedSamples,
   updateChannel,
+  updateResourceCheck,
   upsertSubject,
   seedDefaults,
 } from './db.js';
@@ -301,6 +305,34 @@ function rewriteHlsPlaylist(
       return proxifyHlsUri(line, playlistUrl, referer, externalBase);
     })
     .join('\n');
+}
+
+
+/** 分享被取消/失效时，直接把资源标记为 invalid，避免界面一直显示“有效”。 */
+/** 把客户端的逻辑 Range 平移到真实文件偏移（跳过伪装头）。 */
+function shiftRangeHeader(range: string, skip: number): string {
+  const match = /^bytes=(\d+)-(\d*)$/i.exec(range.trim());
+  if (!match) return range;
+  const start = Number(match[1]) + skip;
+  const end = match[2] ? String(Number(match[2]) + skip) : '';
+  return `bytes=${start}-${end}`;
+}
+
+/** 把上游的 Content-Range 换算回逻辑偏移。 */
+function shiftContentRange(value: string, skip: number): string {
+  const match = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(value.trim());
+  if (!match) return value;
+  return `bytes ${Number(match[1]) - skip}-${Number(match[2]) - skip}/${Number(match[3]) - skip}`;
+}
+
+const SHARE_DEAD = /分享(不存在|已失效|已过期|被取消|目录为空)|文件不存在或已被删除|链接访问受限|需要提取码|提取码错误|没有识别到视频文件|没有视频文件/;
+function markShareDead(resourceId: string, message: string): void {
+  if (!SHARE_DEAD.test(message)) return;
+  try {
+    updateResourceCheck(resourceId, 'invalid', '', message);
+  } catch {
+    // 标记失败不影响返回错误
+  }
 }
 
 export async function registerRoutes(app: FastifyInstance): Promise<void> {
@@ -796,6 +828,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     try {
       if (parseQuarkShare(resource.url, resource.password)) {
         const result = await resolveQuarkShare(resource.url, resource.password);
+        // 只有字幕/压缩包/空分享的条目直接标失效，免得在列表里冒充“有效”
+        if (!result.files.length || /没有识别到视频文件/.test(result.message || '')) {
+          markShareDead(id, result.message || '没有视频文件');
+        }
+        setResourceDirect(id, result.files, result.message);
         return {
           ...result,
           files: result.files.map((file) => ({
@@ -806,6 +843,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       }
       if (parseMobileShare(resource.url, resource.password)) {
         const result = await resolveMobileShare(resource.url, resource.password);
+        setResourceDirect(id, result.files, result.message);
         return {
           ...result,
           files: result.files.map((file) => ({
@@ -849,8 +887,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           '该资源不是可直接解析的夸克/移动云盘分享或视频直链。可以先复制链接到对应网盘 App 打开。',
       };
     } catch (error) {
+      const message = errorMessage(error);
+      markShareDead(id, message);
       reply.code(400);
-      return { error: errorMessage(error) };
+      return { error: message };
     }
   });
 
@@ -926,8 +966,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         },
       };
     } catch (error) {
+      const message = errorMessage(error);
+      markShareDead(id, message);
       reply.code(400);
-      return { error: errorMessage(error) };
+      return { error: message };
     }
   });
 
@@ -964,6 +1006,116 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // 把某个文件导出成 .strm，写进媒体库目录（默认 ~/Movies/CineNest）。
+  /** 从文件名里解析「第 N 季 + 第 M 集」，返回 season/episode；没有则 null。 */
+  function parseSeasonEpisode(name: string): { season: number; episode: number } | null {
+    const s = name;
+    let m = s.match(/[Ss](\d{1,2})[ ._-]*[Ee][Pp]?(\d{1,3})/);
+    if (m) return { season: Number(m[1]), episode: Number(m[2]) };
+    m = s.match(/第\s*(\d{1,2})\s*季.*?第\s*(\d{1,3})\s*[集话]/);
+    if (m) return { season: Number(m[1]), episode: Number(m[2]) };
+    m = s.match(/第\s*(\d{1,3})\s*[集话]/);
+    if (m) return { season: 1, episode: Number(m[1]) };
+    m = s.match(/(\d{1,2})[ ._-]*[xX][ ._-]*(\d{1,3})/);
+    if (m) return { season: Number(m[1]), episode: Number(m[2]) };
+    return null;
+  }
+
+  /** 导出后触发 Emby 局部刷新，让爆米花等客户端立刻看到新条目。 */
+  async function refreshEmbyLibrary(): Promise<boolean> {
+    if (!config.embyUrl || !config.embyToken) return false;
+    const base = config.embyUrl.replace(/\/+$/, '');
+    // Emby 默认自签证书，Node fetch 会报 cert 错误，这里单独放行（仅用于这个请求）
+    const dispatcher =
+      base.startsWith('https:') && config.embyInsecure
+        ? new Agent({ connect: { rejectUnauthorized: false } })
+        : undefined;
+    try {
+      // 找到名为 embyLibraryName 的媒体库
+      const libs = await undiciFetch(`${base}/Library/VirtualFolders?api_key=${config.embyToken}`, {
+        signal: AbortSignal.timeout(8000),
+        dispatcher,
+      });
+      const list = (await libs.json()) as Array<{ Name?: string; ItemId?: string }>;
+      const want = config.embyLibraryName.trim();
+      const lib =
+        list.find((item) => item.Name === want) ||
+        list.find((item) => (item.Name || '').trim().toLowerCase() === want.toLowerCase());
+      if (!lib?.ItemId) return false;
+      await undiciFetch(`${base}/Items/${lib.ItemId}/Refresh?api_key=${config.embyToken}`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(8000),
+        dispatcher,
+      });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      dispatcher?.destroy();
+    }
+  }
+
+  /** 生成 Kodi/Emby 兼容的 NFO，写入 strm 同目录，让 Emby 不再需要联网刮削。 */
+  function writeNfo(dir: string, kind: 'movie' | 'tvshow', subject: Subject): void {
+    const esc = (value: string) =>
+      value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const genre = (subject.genres || []).map(esc).map((g) => `    <genre>${g}</genre>`).join('\n');
+    const directors = (subject.directors || []).map(esc).map((d) => `    <director>${d}</director>`).join('\n');
+    const actors = (subject.actors || []).map(esc).map((a) => `    <actor><name>${a}</name></actor>`).join('\n');
+    const uniqueid = kind === 'movie'
+      ? `    <uniqueid type="douban" default="true">${esc(subject.id)}</uniqueid>`
+      : `    <uniqueid type="douban" default="true">${esc(subject.id)}</uniqueid>`;
+    const rating = subject.rating > 0
+      ? `    <rating>${subject.rating.toFixed(1)}</rating>\n    <votes>${subject.ratingCount || 0}</votes>`
+      : '';
+    const nfo =
+      kind === 'movie'
+        ? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<movie>
+  <title>${esc(subject.title)}</title>
+  <originaltitle>${esc(subject.originalTitle)}</originaltitle>
+  <year>${esc(subject.year || '')}</year>
+  <plot>${esc(subject.intro || '')}</plot>
+  <outline>${esc(subject.intro || '')}</outline>
+  <runtime>${esc(subject.duration || '')}</runtime>
+  <poster>poster.jpg</poster>
+${rating}
+${genre}
+${directors}
+${actors}
+${uniqueid}
+</movie>`
+        : `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<tvshow>
+  <title>${esc(subject.title)}</title>
+  <originaltitle>${esc(subject.originalTitle)}</originaltitle>
+  <year>${esc(subject.year || '')}</year>
+  <plot>${esc(subject.intro || '')}</plot>
+  <poster>poster.jpg</poster>
+${rating}
+${genre}
+${actors}
+${uniqueid}
+</tvshow>`;
+    fs.writeFileSync(path.join(dir, kind === 'movie' ? 'movie.nfo' : 'tvshow.nfo'), nfo, 'utf8');
+  }
+
+  /** 下载豆瓣海报存成 poster.jpg（失败则跳过，不阻塞导出）。 */
+  async function downloadPoster(posterUrl: string, dir: string): Promise<void> {
+    if (!posterUrl.startsWith('http')) return;
+    try {
+      const res = await undiciFetch(posterUrl, {
+        signal: AbortSignal.timeout(15000),
+        headers: { 'User-Agent': config.userAgent, Referer: 'https://movie.douban.com/' },
+      });
+      if (!res.ok || !res.body) return;
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length < 1000) return;
+      fs.writeFileSync(path.join(dir, 'poster.jpg'), buf);
+    } catch {
+      // 海报下载失败不影响导出
+    }
+  }
+
   app.post('/api/strm/export', async (request, reply) => {
     const body = (request.body || {}) as {
       resourceId?: string;
@@ -1007,11 +1159,124 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       fs.mkdirSync(dir, { recursive: true });
       const filePath = path.join(dir, strmName);
       fs.writeFileSync(filePath, `${base}/api/stream/${key}\n`, 'utf8');
-      return { ok: true, path: filePath, url: `${base}/api/stream/${key}` };
+      // 附带元数据：豆瓣 NFO + 海报，Emby 扫描时直接满配
+      const subject = getSubject(resource.subjectId || '');
+      if (subject) {
+        writeNfo(dir, mediaType === 'tv' ? 'tvshow' : 'movie', subject);
+        if (subject.poster) await downloadPoster(subject.poster, dir);
+      }
+      const refreshed = await refreshEmbyLibrary();
+      return { ok: true, path: filePath, url: `${base}/api/stream/${key}`, embyRefreshed: refreshed };
     } catch (error) {
       reply.code(500);
       return { error: errorMessage(error) };
     }
+  });
+
+  // 把整部剧导入媒体库：挑一个「分集最全」的分享，导出它的所有分集
+  app.post('/api/strm/export-series', async (request, reply) => {
+    const body = (request.body || {}) as { subjectId?: string; title?: string };
+    if (!body.subjectId) {
+      reply.code(400);
+      return { error: '缺少 subjectId' };
+    }
+    const subject = getSubject(body.subjectId);
+    if (!subject) {
+      reply.code(404);
+      return { error: '剧集不存在' };
+    }
+    const title = (body.title || subject.title).replace(/[/:\?*"<>|]/g, ' ').trim();
+    const resources = listResourcesForSubject(body.subjectId, undefined, false);
+    const results: Array<{ title: string; path: string }> = [];
+
+    // 第一遍：逐个解析，找出「视频文件最多」的那个分享（通常是整季合集）
+    let best: { resource: typeof resources[0]; files: Array<{ fid: string; name: string; size: number; isDir: boolean; path: string }> } | null = null;
+    let bestCount = 0;
+    const VIDEO_RE = /\.(mp4|mkv|avi|mov|m4v|ts|m2ts|webm|flv|wmv|rmvb|rm|iso)$/i;
+    for (const resource of resources) {
+      try {
+        if (!parseQuarkShare(resource.url, resource.password)) continue;
+        const resolved = await resolveQuarkShare(resource.url, resource.password);
+        const videos = (resolved.files || []).filter((item) => !item.isDir && VIDEO_RE.test(item.name));
+        if (videos.length > bestCount) {
+          bestCount = videos.length;
+          best = { resource, files: videos };
+        }
+        if (videos.length >= 10) break; // 已经够多，不用再翻
+      } catch {
+        continue;
+      }
+    }
+
+    if (!best) {
+      reply.code(404);
+      return { error: '没有找到可播放的剧集资源' };
+    }
+
+    const proto = String(request.headers['x-forwarded-proto'] || 'http');
+    const base = (request.headers.host ? `${proto}://${request.headers.host}` : `${proto}://${config.host}:${config.port}`).replace(/\/+$/, '');
+    const stem = title.replace(/\s+/g, '.');
+
+    for (const video of best.files) {
+      const key = signStreamKey({ r: best.resource.id, f: video.fid, n: video.name, s: Number(video.size || 0) });
+      const se = parseSeasonEpisode(video.name);
+      const seasonNo = se ? se.season : 1;
+      const dir = path.join(config.strmDir, '剧集', title, `Season ${seasonNo}`);
+      fs.mkdirSync(dir, { recursive: true });
+      const strmName = se
+        ? `${stem}.S${String(seasonNo).padStart(2, '0')}E${String(se.episode).padStart(2, '0')}.strm`
+        : `${video.name.replace(/\.[^.]+$/, '')}.strm`;
+      const filePath = path.join(dir, strmName);
+      fs.writeFileSync(filePath, `${base}/api/stream/${key}\n`, 'utf8');
+      results.push({ title: video.name, path: filePath });
+    }
+
+    // 写剧集 NFO + 海报
+    const showDir = path.join(config.strmDir, '剧集', title);
+    writeNfo(showDir, 'tvshow', subject);
+    if (subject.poster) await downloadPoster(subject.poster, showDir);
+    const refreshed = await refreshEmbyLibrary();
+    return { ok: true, count: results.length, embyRefreshed: refreshed, paths: results.map((r) => r.path) };
+  });
+
+  // 电影：自动选最佳资源（真实文件最大）导出到媒体库
+  app.post('/api/strm/export-best', async (request, reply) => {
+    const body = (request.body || {}) as { subjectId?: string };
+    if (!body.subjectId) {
+      reply.code(400);
+      return { error: '缺少 subjectId' };
+    }
+    const subject = getSubject(body.subjectId);
+    if (!subject) {
+      reply.code(404);
+      return { error: '条目不存在' };
+    }
+    const resources = listResourcesForSubject(body.subjectId, undefined, false);
+    for (const resource of resources) {
+      try {
+        if (!parseQuarkShare(resource.url, resource.password)) continue;
+        const resolved = await resolveQuarkShare(resource.url, resource.password);
+        const videos = (resolved.files || []).filter((item) => !item.isDir && /\.(mp4|mkv|avi|mov|m4v|ts|m2ts|webm|flv|wmv|rmvb|rm|iso)$/i.test(item.name));
+        if (!videos.length) continue;
+        const video = videos.reduce((max, item) => ((item.size || 0) > (max.size || 0) ? item : max), videos[0]);
+        const title = subject.title.replace(/[/:\?*"<>|]/g, ' ').trim();
+        const key = signStreamKey({ r: resource.id, f: video.fid, n: video.name, s: Number(video.size || 0) });
+        const proto = String(request.headers['x-forwarded-proto'] || 'http');
+        const base = (request.headers.host ? `${proto}://${request.headers.host}` : `${proto}://${config.host}:${config.port}`).replace(/\/+$/, '');
+        const dir = path.join(config.strmDir, '电影', subject.year ? `${title} (${subject.year})` : title);
+        fs.mkdirSync(dir, { recursive: true });
+        const filePath = path.join(dir, `${title}.strm`);
+        fs.writeFileSync(filePath, `${base}/api/stream/${key}\n`, 'utf8');
+        writeNfo(dir, 'movie', subject);
+        if (subject.poster) await downloadPoster(subject.poster, dir);
+        const refreshed = await refreshEmbyLibrary();
+        return { ok: true, path: filePath, embyRefreshed: refreshed };
+      } catch {
+        continue;
+      }
+    }
+    reply.code(404);
+    return { error: '没有找到可播放的视频资源' };
   });
 
   app.get('/api/config', async (request) => {
@@ -1140,7 +1405,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         if (cookie) headers.Cookie = cookie;
       }
       const range = request.headers.range;
-      if (range) headers.Range = range;
+      // 资源站会给文件塞伪装头（如 8 字节 PNG），这里的 skip 是对外逻辑偏移
+      const skip = target.skip || 0;
+      if (range && !skip) headers.Range = range;
 
       // 播放请求诊断：记录来源、请求方式与上游主机，便于排查播放失败。
       const playUa = String(request.headers['user-agent'] || '');
@@ -1183,6 +1450,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           urls: [target.url, ...(target.alts || [])],
           headers,
           range,
+          skipBytes: skip,
           signal: abortParallel.signal,
           ...(chunkMb ? { chunkSize: chunkMb * 1024 * 1024 } : {}),
           // 8MB 大分片直接从 8 路起播：实测 4 路约 30Mbps、8 路约 38Mbps、
@@ -1217,6 +1485,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         // 必须走直连优先的上游请求：代理软件没开时，全局 fetch 会直接连不上。
         playTrafficEntry(token).concurrency = 1;
         const upstreamFetch = isQuark ? quarkFetch : mediaFetch;
+        if (skip) {
+          // 单流路径也要把 Range 平移到真实偏移
+          headers.Range = range ? shiftRangeHeader(range, skip) : `bytes=${skip}-`;
+        }
         const fetchUpstream = () =>
           upstreamFetch(target.url, {
             method: request.method === 'HEAD' ? 'HEAD' : 'GET',
@@ -1231,7 +1503,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           headers.Cookie = await refreshQuarkTicket(true);
           upstream = await fetchUpstream();
         }
-        reply.code(upstream.status);
+        reply.code(skip && !range ? 200 : upstream.status);
 
         const contentType = upstream.headers.get('content-type') || '';
         const mightBePlaylist =
@@ -1264,7 +1536,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           'etag',
           'last-modified',
         ]) {
-          const value = upstream.headers.get(key);
+          let value = upstream.headers.get(key);
+          if (value && skip && key === 'content-range') value = shiftContentRange(value, skip);
           if (value) reply.header(key, value);
         }
         reply.header('Cache-Control', 'no-store');

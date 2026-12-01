@@ -4068,3 +4068,100 @@ h2 {
     grid-column: 2;
   }
 }
+
+/* 资源卡片：画质标签 + 文件列表 */
+.resource-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 2px;
+}
+
+.quality-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: #f0c98d;
+  background: rgba(240, 160, 60, 0.12);
+  border: 1px solid rgba(240, 160, 60, 0.25);
+  white-space: nowrap;
+}
+
+.resource-files {
+  margin-top: 12px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.08);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.resource-file-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 52px 84px;
+  gap: 10px;
+  align-items: center;
+  font-size: 12px;
+  color: #b9b9c0;
+}
+
+.resource-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.resource-file-format {
+  text-align: center;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: #8f8f99;
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
+.resource-file-size {
+  text-align: right;
+  color: #d8b483;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 卡片快捷操作按钮（悬停显示） */
+.media-card-quick-actions {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  gap: 6px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  z-index: 3;
+}
+
+.media-card:hover .media-card-quick-actions {
+  opacity: 1;
+}
+
+.media-quick-btn {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  cursor: pointer;
+  backdrop-filter: blur(4px);
+}
+
+.media-quick-btn:hover {
+  background: rgba(240, 160, 60, 0.85);
+  border-color: rgba(240, 160, 60, 1);
+}

@@ -382,7 +382,7 @@ export function PlayerModal({
         }),
       });
       if (result.error) throw new Error(result.error);
-      toast.push(`已写入 ${result.path || '媒体库'}`, 'success');
+      toast.push(`已写入 ${result.path || '媒体库'}${(result as any).embyRefreshed ? '，Emby 已刷新' : ''}`, 'success');
     } catch (error) {
       toast.push(error instanceof Error ? error.message : '导出失败', 'error');
     }

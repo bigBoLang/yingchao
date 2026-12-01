@@ -91,6 +91,12 @@ export const config = {
   lanIp: process.env.LAN_IP || '',
   // Emby 媒体库目录：导出 .strm 时写到这里
   strmDir: process.env.STRM_DIR || path.join(os.homedir(), 'Movies', 'CineNest'),
+  // Emby 服务地址 + token：导出后自动触发该媒体库刷新，让客户端（爆米花等）立刻可见
+  embyUrl: process.env.EMBY_URL || '',
+  embyToken: process.env.EMBY_TOKEN || '',
+  embyLibraryName: process.env.EMBY_LIBRARY_NAME || '影巢',
+  // Emby 默认用自签证书，Node 的 fetch 会直接拒绝；本地访问时默认放行（EMBY_INSECURE=0 可关闭）
+  embyInsecure: process.env.EMBY_INSECURE !== '0',
   userAgent:
     process.env.USER_AGENT ||
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',

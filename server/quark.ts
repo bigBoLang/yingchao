@@ -587,6 +587,39 @@ async function requestDownloadUrl(fid: string, cookie: string, ua: string): Prom
   };
 }
 
+/**
+ * 资源站常给 MKV 前面塞 8 字节 PNG 头来绕过内容扫描，
+ * 播放器从第 0 字节解析会直接失败（一直转圈）。这里探测一下该跳过多少字节。
+ */
+async function detectFakePrefix(url: string, cookie: string): Promise<number> {
+  try {
+    const response = await fetch(url, {
+      headers: { ...quarkHeaders(cookie), Range: 'bytes=0-63', 'Accept-Encoding': 'identity' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (response.status !== 206 || !response.body) {
+      await response.body?.cancel().catch(() => {});
+      return 0;
+    }
+    const buffer = Buffer.from(await response.arrayBuffer());
+    const prefixes: Array<{ len: number; magic: number[] }> = [
+      { len: 8, magic: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] }, // PNG
+      { len: 3, magic: [0xff, 0xd8, 0xff] }, // JPEG
+      { len: 6, magic: [0x47, 0x49, 0x46, 0x38, 0x39, 0x61] }, // GIF89a
+    ];
+    for (const item of prefixes) {
+      if (!item.magic.every((byte, index) => buffer[index] === byte)) continue;
+      const rest = buffer.subarray(item.len, item.len + 4);
+      const ebml = rest[0] === 0x1a && rest[1] === 0x45 && rest[2] === 0xdf && rest[3] === 0xa3;
+      const ftyp = rest.toString('ascii') === 'ftyp';
+      if (ebml || ftyp) return item.len;
+    }
+  } catch {
+    // 探测失败就按原样播
+  }
+  return 0;
+}
+
 async function getFileDownloadUrl(fid: string, cookie: string): Promise<string> {
   let result = await requestDownloadUrl(fid, cookie, config.userAgent);
   // 免费账号对大文件会返回 23018，换成桌面客户端 UA 可以拿到直链。
@@ -646,6 +679,8 @@ const playUrlCache = new Map<
     resolution?: string;
     /** 备用直链（TV 下载接口），和主链指向同一份原始字节，用于分片并发。 */
     alts?: string[];
+    /** 需要跳过的伪装头长度（0 表示正常文件）。 */
+    skip?: number;
     expires: number;
   }
 >();
@@ -685,6 +720,7 @@ export async function resolveQuarkFileDownload(options: {
   proxyUrl: string;
   directUrl: string;
   altUrls?: string[];
+  skipBytes?: number;
   savedFid: string;
   reused: boolean;
   driver: 'tv' | 'pc';
@@ -755,9 +791,11 @@ export async function resolveQuarkFileDownload(options: {
         options.chunkMb,
         options.single,
         cachedPlay.alts,
+        cachedPlay.skip || 0,
       ),
       directUrl: cachedPlay.url,
       altUrls: cachedPlay.alts || [],
+      skipBytes: cachedPlay.skip || 0,
       savedFid: saved.fid,
       reused: saved.reused,
       driver: cachedPlay.driver,
@@ -796,6 +834,8 @@ export async function resolveQuarkFileDownload(options: {
     line === 'original'
       ? [tvUrl, pcUrl].filter((item, index, list) => item && item !== directUrl && list.indexOf(item) === index)
       : [];
+  // 只在原画线路上做伪头修正：转码流是另一套字节，不能套用。
+  const skipBytes = line === 'original' ? await detectFakePrefix(directUrl, cookie) : 0;
   playUrlCache.set(playKey, {
     fid: saved.fid,
     url: directUrl,
@@ -803,6 +843,7 @@ export async function resolveQuarkFileDownload(options: {
     line,
     ...(resolution ? { resolution } : {}),
     ...(alts.length ? { alts } : {}),
+    ...(skipBytes ? { skip: skipBytes } : {}),
     expires: Date.now() + PLAY_URL_TTL_MS,
   });
   pruneCache(playUrlCache, 500);
@@ -815,9 +856,11 @@ export async function resolveQuarkFileDownload(options: {
       options.chunkMb,
       options.single,
       alts,
+      skipBytes,
     ),
     directUrl,
     altUrls: alts,
+    skipBytes,
     savedFid: saved.fid,
     reused: saved.reused,
     driver,
@@ -913,6 +956,8 @@ export function signPlayUrl(
   single = false,
   /** 备用直链：和主链同内容，播放代理会把分片轮流分给它们。 */
   alts: string[] = [],
+  /** 需要跳过的伪装头字节数。 */
+  skip = 0,
 ): string {
   const payload = JSON.stringify({
     u: url,
@@ -923,6 +968,7 @@ export function signPlayUrl(
     ...(chunkMb ? { c: chunkMb } : {}),
     ...(single ? { s: 1 } : {}),
     ...(alts.length ? { a: alts } : {}),
+    ...(skip ? { k: skip } : {}),
   });
   const encoded = Buffer.from(payload).toString('base64url');
   const signature = crypto
@@ -1010,6 +1056,7 @@ export function verifyPlayToken(
   chunkMb?: number;
   single?: boolean;
   alts?: string[];
+  skip?: number;
 } | null {
   if (token.startsWith('s.')) {
     const id = token.slice(2);
@@ -1039,6 +1086,7 @@ export function verifyPlayToken(
       c?: number;
       s?: number;
       a?: string[];
+      k?: number;
     };
     if (!payload.u || !payload.e || payload.e < Math.floor(Date.now() / 1000)) return null;
     return {
@@ -1048,6 +1096,7 @@ export function verifyPlayToken(
       ...(typeof payload.c === 'number' && payload.c > 0 ? { chunkMb: payload.c } : {}),
       ...(payload.s === 1 ? { single: true } : {}),
       ...(Array.isArray(payload.a) ? { alts: payload.a.filter((x) => typeof x === 'string') } : {}),
+      ...(typeof payload.k === 'number' && payload.k > 0 ? { skip: payload.k } : {}),
     };
   } catch {
     return null;

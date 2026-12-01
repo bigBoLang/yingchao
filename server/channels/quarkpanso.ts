@@ -302,7 +302,7 @@ export async function searchQuarkPanSo(
       channelName: channel.name,
       raw: {
         ...item,
-        matchScore: titleMatchScore(query.title, title),
+        matchScore: titleMatchScore(query.title, title, query.year),
       },
     });
     if (normalized) links.push(normalized);

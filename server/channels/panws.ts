@@ -98,7 +98,7 @@ export async function searchPanws(
       channelName: channel.name,
       raw: {
         drive,
-        matchScore: titleMatchScore(query.title, title),
+        matchScore: titleMatchScore(query.title, title, query.year),
       },
     });
     if (normalized) links.push(normalized);
