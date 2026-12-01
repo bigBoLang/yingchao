@@ -973,6 +973,30 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  /** 导出 .strm 时用的对外地址：优先 STRM_BASE_URL，其次浏览器 Origin/Referer，最后按请求头拼。 */
+  function exportBase(request: FastifyRequest): string {
+    if (config.strmBaseUrl) return config.strmBaseUrl.replace(/\/+$/, '');
+    const origin = request.headers.origin || request.headers.referer;
+    if (origin) {
+      try {
+        return new URL(origin).origin;
+      } catch {
+        // Referer 不合法就继续往下走
+      }
+    }
+    const xfProto = String(request.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+    const xfHost = String(request.headers['x-forwarded-host'] || '').split(',')[0].trim();
+    const proto = xfProto || 'http';
+    const host = xfHost || String(request.headers.host || `${config.host}:${config.port}`);
+    const base = `${proto}://${host}`.replace(/\/+$/, '');
+    // 在本机用 127.0.0.1 触发导出时，改成 PUBLIC_IP，否则手机/电视上的播放器打不开
+    if (config.publicIp && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|$)/.test(base)) {
+      const pub = config.publicIp.includes('://') ? config.publicIp : `https://${config.publicIp}`;
+      return pub.replace(/\/+$/, '');
+    }
+    return base;
+  }
+
   // 给 Emby 用的长期播放地址：每次访问重新解析直链，再跳到最新的 /api/play token。
   app.get('/api/stream/:key', async (request, reply) => {
     const { key } = request.params as { key: string };
@@ -1146,8 +1170,7 @@ ${uniqueid}
       n: body.name,
       s: Number(body.size || 0),
     });
-    const proto = String(request.headers['x-forwarded-proto'] || 'http');
-    const base = (body.baseUrl || `${proto}://${request.headers.host || `${config.host}:${config.port}`}`).replace(/\/+$/, '');
+    const base = (body.baseUrl || exportBase(request)).replace(/\/+$/, '');
     const root = config.strmDir;
     const dir =
       mediaType === 'tv'
@@ -1213,8 +1236,7 @@ ${uniqueid}
       return { error: '没有找到可播放的剧集资源' };
     }
 
-    const proto = String(request.headers['x-forwarded-proto'] || 'http');
-    const base = (request.headers.host ? `${proto}://${request.headers.host}` : `${proto}://${config.host}:${config.port}`).replace(/\/+$/, '');
+    const base = exportBase(request);
     const stem = title.replace(/\s+/g, '.');
 
     for (const video of best.files) {
@@ -1261,8 +1283,7 @@ ${uniqueid}
         const video = videos.reduce((max, item) => ((item.size || 0) > (max.size || 0) ? item : max), videos[0]);
         const title = subject.title.replace(/[/:\?*"<>|]/g, ' ').trim();
         const key = signStreamKey({ r: resource.id, f: video.fid, n: video.name, s: Number(video.size || 0) });
-        const proto = String(request.headers['x-forwarded-proto'] || 'http');
-        const base = (request.headers.host ? `${proto}://${request.headers.host}` : `${proto}://${config.host}:${config.port}`).replace(/\/+$/, '');
+        const base = exportBase(request);
         const dir = path.join(config.strmDir, '电影', subject.year ? `${title} (${subject.year})` : title);
         fs.mkdirSync(dir, { recursive: true });
         const filePath = path.join(dir, `${title}.strm`);

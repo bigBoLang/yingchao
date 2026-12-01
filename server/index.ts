@@ -12,7 +12,7 @@ import { getServerPublicIp, lanRedirectUrl } from './lan.js';
 const app = Fastify({
   logger: false,
   bodyLimit: 2 * 1024 * 1024,
-  routerOptions: { maxParamLength: 4096 },
+  routerOptions: { maxParamLength: 20000 },
   trustProxy: true,
 });
 

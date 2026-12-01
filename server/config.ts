@@ -97,6 +97,8 @@ export const config = {
   embyLibraryName: process.env.EMBY_LIBRARY_NAME || '影巢',
   // Emby 默认用自签证书，Node 的 fetch 会直接拒绝；本地访问时默认放行（EMBY_INSECURE=0 可关闭）
   embyInsecure: process.env.EMBY_INSECURE !== '0',
+  // 导出 .strm 时写入的对外地址（如 https://yingchao.example.com）；不填则按浏览器访问地址推断
+  strmBaseUrl: process.env.STRM_BASE_URL || '',
   userAgent:
     process.env.USER_AGENT ||
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
