@@ -385,8 +385,17 @@ export async function ensureQuarkSpace(
   const folderFid = await ensureSaveFolder(cookie);
   const items = await listDriveFolder(folderFid, cookie);
   const active = activePlaybackFids();
+  // 保护最近 6 小时转存的文件：账号本身占用就超过目标值时，清理永远达不到目标，
+  // 旧逻辑会把刚转存的文件也删掉，导致紧接着的播放报「file not found」。
+  const protectAfter = Date.now() - 6 * 3600 * 1000;
   const candidates = items
-    .filter((item) => !item.dir && item.fid && !active.has(String(item.fid)))
+    .filter(
+      (item) =>
+        !item.dir &&
+        item.fid &&
+        !active.has(String(item.fid)) &&
+        Number(item.created_at || 0) < protectAfter,
+    )
     .sort((left, right) => Number(left.created_at || 0) - Number(right.created_at || 0));
 
   let removed = 0;
@@ -582,6 +591,11 @@ async function getFileDownloadUrl(fid: string, cookie: string): Promise<string> 
   let result = await requestDownloadUrl(fid, cookie, config.userAgent);
   // 免费账号对大文件会返回 23018，换成桌面客户端 UA 可以拿到直链。
   if (result.code === 23018) {
+    result = await requestDownloadUrl(fid, cookie, QUARK_ELECTRON_UA);
+  }
+  // 21001 = 文件还没就绪（大文件转存刚返回成功时常见），等几秒重试。
+  for (let attempt = 0; result.code === 21001 && attempt < 3; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 1500 + attempt * 1500));
     result = await requestDownloadUrl(fid, cookie, QUARK_ELECTRON_UA);
   }
   if (result.code !== 0) {
