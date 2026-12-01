@@ -1148,11 +1148,11 @@ ${genre}
 ${actors}
 ${uniqueid}
 </tvshow>`;
-    fs.writeFileSync(path.join(dir, kind === 'movie' ? 'movie.nfo' : 'tvshow.nfo'), nfo, 'utf8');
+    fs.writeFileSync(path.join(dir, kind === 'movie' ? `${subject.title}.nfo` : 'tvshow.nfo'), nfo, 'utf8');
   }
 
   /** 下载豆瓣海报存成 poster.jpg + fanart.jpg（失败则跳过，不阻塞导入）。 */
-  async function downloadPoster(posterUrl: string, dir: string): Promise<void> {
+  async function downloadPoster(posterUrl: string, dir: string, names: { poster?: string; fanart?: string } = {}): Promise<void> {
     if (!posterUrl.startsWith('http')) return;
     try {
       const res = await undiciFetch(posterUrl, {
@@ -1162,9 +1162,9 @@ ${uniqueid}
       if (!res.ok || !res.body) return;
       const buf = Buffer.from(await res.arrayBuffer());
       if (buf.length < 1000) return;
-      fs.writeFileSync(path.join(dir, 'poster.jpg'), buf);
+      fs.writeFileSync(path.join(dir, names.poster || 'poster.jpg'), buf);
       // 背景图（fanart）：剧集详情页的头图靠它，没有就只剩一块黑的
-      fs.writeFileSync(path.join(dir, 'fanart.jpg'), buf);
+      fs.writeFileSync(path.join(dir, names.fanart || 'fanart.jpg'), buf);
     } catch {
       // 海报下载失败不影响导入
     }
@@ -1205,7 +1205,7 @@ ${uniqueid}
     const dir =
       mediaType === 'tv'
         ? path.join(root, title)
-        : path.join(root, year ? `${title} (${year})` : title);
+        : root;
     const strmName =
       mediaType === 'tv' ? `${fileName.replace(/\.[^.]+$/, '')}.strm` : `${title}.strm`;
     try {
@@ -1216,7 +1216,10 @@ ${uniqueid}
       const subject = getSubject(resource.subjectId || '');
       if (subject) {
         writeNfo(dir, mediaType === 'tv' ? 'tvshow' : 'movie', subject);
-        if (subject.poster) await downloadPoster(subject.poster, dir);
+        if (subject.poster) {
+          if (mediaType === 'tv') await downloadPoster(subject.poster, dir);
+          else await downloadPoster(subject.poster, dir, { poster: `${title}-poster.jpg`, fanart: `${title}-fanart.jpg` });
+        }
       }
       const refreshed = await refreshEmbyLibrary();
       return { ok: true, path: filePath, url: `${base}/api/stream/${key}`, embyRefreshed: refreshed };
@@ -1314,12 +1317,13 @@ ${uniqueid}
         const title = subject.title.replace(/[/:\?*"<>|]/g, ' ').trim();
         const key = signStreamKey({ r: resource.id, f: video.fid, n: video.name, s: Number(video.size || 0) });
         const base = exportBase(request);
-        const dir = path.join(config.strmDir, subject.year ? `${title} (${subject.year})` : title);
+        // 电影：彻底平铺——直接进媒体库根目录（`<片名>.strm` + `<片名>.nfo` + `<片名>-poster.jpg` 等）
+        const dir = path.join(config.strmDir);
         fs.mkdirSync(dir, { recursive: true });
         const filePath = path.join(dir, `${title}.strm`);
         fs.writeFileSync(filePath, `${base}/api/stream/${key}\n`, 'utf8');
         writeNfo(dir, 'movie', subject);
-        if (subject.poster) await downloadPoster(subject.poster, dir);
+        if (subject.poster) await downloadPoster(subject.poster, dir, { poster: `${title}-poster.jpg`, fanart: `${title}-fanart.jpg` });
         const refreshed = await refreshEmbyLibrary();
         return { ok: true, path: filePath, embyRefreshed: refreshed };
       } catch {
