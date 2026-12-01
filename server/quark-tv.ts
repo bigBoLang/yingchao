@@ -8,8 +8,10 @@ import { quarkFetch as fetch } from './direct-fetch.js';
 const TV_API = 'https://open-api-drive.quark.cn';
 // 官方 /token 需要额外的 _timestamp 签名，TV 客户端扫码换 token 走的社区转发。
 const TV_CODE_API = 'http://api.extscreen.com/quarkdrive';
-const TV_CLIENT_ID = 'd3194e61504e493eb6222857bccfed94';
-const TV_SIGN_KEY = 'kw2dvtd7p4t3pjl2d9ed9yc8yej8kw2d';
+// 客户端签名密钥不入库：本地在 .env 里配置 QUARK_TV_SIGN_KEY，
+// 没配置时 TV 线路会自动降级回 PC 直链（不影响原画播放）。
+const TV_CLIENT_ID = process.env.QUARK_TV_CLIENT_ID || 'd3194e61504e493eb6222857bccfed94';
+const TV_SIGN_KEY = process.env.QUARK_TV_SIGN_KEY || '';
 const TV_APP_VER = '1.8.2.2';
 const TV_CHANNEL = 'GENERAL';
 const TV_UA =
@@ -66,6 +68,7 @@ function deviceParams(): Record<string, string> {
 }
 
 function signRequest(method: string, pathname: string) {
+  if (!TV_SIGN_KEY) throw new Error('未配置 QUARK_TV_SIGN_KEY，TV 线路不可用');
   const timestamp = String(Date.now());
   const token = crypto
     .createHash('sha256')

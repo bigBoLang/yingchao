@@ -18,6 +18,8 @@ import { isProxyReachable } from './direct-fetch.js';
 const START_WAIT_MS = 15_000;
 const MAX_RESTARTS = 3;
 const STABLE_RUN_MS = 60_000;
+// 连续退出太多次时不要彻底放弃：冷却一段时间后再试，避免一次网络抖动就让检索永久失效。
+const RETRY_COOLDOWN_MS = 5 * 60_000;
 
 let child: ChildProcess | null = null;
 let childStartedAt = 0;
@@ -26,6 +28,7 @@ let stopping = false;
 let restarts = 0;
 let restartTimer: NodeJS.Timeout | null = null;
 let managedBin = '';
+let noticedExternal = false;
 
 function log(message: string): void {
   console.log(`[pansou] ${message}`);
@@ -150,7 +153,16 @@ function onExit(code: number | null, signal: NodeJS.Signals | null): void {
   if (stopping) return;
   if (Date.now() - childStartedAt > STABLE_RUN_MS) restarts = 0;
   if (restarts >= MAX_RESTARTS) {
-    log(`进程已${reason}，连续退出 ${restarts} 次，停止自动重启`);
+    restarts = 0;
+    log(
+      `进程已${reason}，连续退出 ${MAX_RESTARTS} 次，${Math.round(
+        RETRY_COOLDOWN_MS / 60_000,
+      )} 分钟后再试`,
+    );
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      void startPansou();
+    }, RETRY_COOLDOWN_MS);
     return;
   }
   restarts += 1;
@@ -168,7 +180,8 @@ export async function startPansou(): Promise<void> {
   if (!endpoint) return;
   if (child) return;
   if (await portOpen(endpoint.host, endpoint.port)) {
-    if (!managedBin) {
+    if (!managedBin && !noticedExternal) {
+      noticedExternal = true;
       log(`端口 ${endpoint.port} 已在运行，跳过自动启动`);
     }
     return;

@@ -55,10 +55,13 @@ import {
   getQuarkCookie,
   getQuarkSpace,
   parseQuarkShare,
+  refreshQuarkTicket,
   resolveQuarkFileDownload,
   resolveQuarkShare,
   signPlayUrl,
   signShortPlayUrl,
+  signStreamKey,
+  verifyStreamKey,
   verifyPlayToken,
 } from './quark.js';
 import {
@@ -670,6 +673,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     };
     if (typeof body.quarkCookie === 'string') {
       setSetting('quark_cookie', body.quarkCookie.trim());
+      // 换了 Cookie 就立刻换一次会话票据，避免沿用旧票据的状态。
+      await refreshQuarkTicket(true);
     }
     if (typeof body.quarkTvEnabled === 'boolean') {
       setSetting('quark_tv_enabled', body.quarkTvEnabled);
@@ -917,11 +922,94 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         directHeaders: {
           'User-Agent': config.userAgent,
           Referer: 'https://pan.quark.cn/',
-          ...(viaCloudflare ? {} : { Cookie: getQuarkCookie() }),
+          ...(viaCloudflare ? {} : { Cookie: await refreshQuarkTicket() }),
         },
       };
     } catch (error) {
       reply.code(400);
+      return { error: errorMessage(error) };
+    }
+  });
+
+  // 给 Emby 用的长期播放地址：每次访问重新解析直链，再跳到最新的 /api/play token。
+  app.get('/api/stream/:key', async (request, reply) => {
+    const { key } = request.params as { key: string };
+    const parsed = verifyStreamKey(key);
+    if (!parsed) {
+      reply.code(403);
+      return '播放链接无效或已过期';
+    }
+    const resource = getResource(parsed.r);
+    if (!resource) {
+      reply.code(404);
+      return '资源不存在';
+    }
+    try {
+      const result = await resolveQuarkFileDownload({
+        shareUrl: resource.url,
+        password: resource.password,
+        fid: parsed.f,
+        name: parsed.n,
+        size: Number(parsed.s || 0),
+        line: 'original',
+        chunkMb: 8,
+      });
+      const proto = String(request.headers['x-forwarded-proto'] || 'http');
+      const host = String(request.headers.host || `${config.host}:${config.port}`);
+      return reply.redirect(`${proto}://${host}${result.proxyUrl}`, 302);
+    } catch (error) {
+      reply.code(502);
+      return errorMessage(error);
+    }
+  });
+
+  // 把某个文件导出成 .strm，写进媒体库目录（默认 ~/Movies/CineNest）。
+  app.post('/api/strm/export', async (request, reply) => {
+    const body = (request.body || {}) as {
+      resourceId?: string;
+      fid?: string;
+      name?: string;
+      size?: number;
+      title?: string;
+      year?: string;
+      mediaType?: string;
+      baseUrl?: string;
+    };
+    if (!body.resourceId || !body.fid) {
+      reply.code(400);
+      return { error: '缺少资源或文件 ID' };
+    }
+    const resource = getResource(body.resourceId);
+    if (!resource) {
+      reply.code(404);
+      return { error: '资源不存在' };
+    }
+    const title = (body.title || resource.title || '未命名').replace(/[/:\\?*"<>|]/g, ' ').trim();
+    const year = (body.year || resource.year || '').trim();
+    const mediaType = body.mediaType || resource.mediaType || 'movie';
+    const fileName = (body.name || 'video.mkv').replace(/[/:\\?*"<>|]/g, ' ').trim();
+    const key = signStreamKey({
+      r: body.resourceId,
+      f: body.fid,
+      n: body.name,
+      s: Number(body.size || 0),
+    });
+    const proto = String(request.headers['x-forwarded-proto'] || 'http');
+    const base = (body.baseUrl || `${proto}://${request.headers.host || `${config.host}:${config.port}`}`).replace(/\/+$/, '');
+    const root = config.strmDir;
+    const dir =
+      mediaType === 'tv'
+        ? path.join(root, '剧集', title)
+        : path.join(root, '电影', year ? `${title} (${year})` : title);
+    const strmName =
+      mediaType === 'tv' ? `${fileName.replace(/\.[^.]+$/, '')}.strm` : `${title}.strm`;
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const filePath = path.join(dir, strmName);
+      fs.writeFileSync(filePath, `${base}/api/stream/${key}\n`, 'utf8');
+      return { ok: true, path: filePath, url: `${base}/api/stream/${key}` };
+    } catch (error) {
+      reply.code(500);
       return { error: errorMessage(error) };
     }
   });
@@ -1047,7 +1135,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         Referer: target.referer || (isQuark ? 'https://pan.quark.cn/' : ''),
       };
       if (isQuark) {
-        const cookie = getQuarkCookie();
+        // __puus 票据过期会让直链固定返回 412，这里先换一次新票据。
+        const cookie = await refreshQuarkTicket();
         if (cookie) headers.Cookie = cookie;
       }
       const range = request.headers.range;
@@ -1074,9 +1163,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       // 外部播放器（ExoPlayer/IJK/VLC 等）对分片并发流的兼容性不如浏览器，
       // 统一走单连接渐进式转发，避免起播失败；浏览器仍走多连接并发加速。
       // TVBox 生成的播放地址（token 带 single 标记）也一律单流。
+      // mpv/IINA/VLC 桌面版对 HTTP 渐进流足够健壮，放行并发拉流，
+      // 否则 4K 原盘的瞬时码率只靠一条连接根本喂不满。
       const isExternalPlayer =
         target.single === true ||
-        /exoplayer|ijkplayer|danmaku|mxplayer|nplayer|infuse|potplayer|vlc|mpv/i.test(playUa);
+        /exoplayer|ijkplayer|danmaku|mxplayer|nplayer|infuse|potplayer/i.test(playUa);
 
       // 夸克直链单连接带宽有限。对非 HLS 的视频流拆成多段并发拉取，
       // 让有会员的账号真正跑满多连接带宽；失败时自动回退到单流。
@@ -1088,11 +1179,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         const chunkMb = target.chunkMb || 0;
         const parallel = await openQuarkRangeStream({
           url: target.url,
+          // PC 链 + TV 链：两条链都是原始文件字节，分片轮流分给它们叠加带宽。
+          urls: [target.url, ...(target.alts || [])],
           headers,
           range,
           signal: abortParallel.signal,
           ...(chunkMb ? { chunkSize: chunkMb * 1024 * 1024 } : {}),
-          ...(chunkMb >= 8 ? { concurrency: 4 } : {}),
+          // 8MB 大分片直接从 8 路起播：实测 4 路约 30Mbps、8 路约 38Mbps、
+          // 12 路约 49Mbps，所以没必要从 4 慢慢爬；之后再按吞吐自适应到 16。
+          ...(chunkMb >= 8 ? { concurrency: 12 } : {}),
           // 统计从 CDN 实际拉取的字节，前端换算成实时网速。
           onBytes: (bytes) => addPlayBytes(token, bytes),
           // 并发数交给 openQuarkRangeStream 自适应（4~8 路），
@@ -1102,12 +1197,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           },
         });
         if (parallel) {
-          reply.code(parallel.status);
-          for (const [key, value] of Object.entries(parallel.headers)) {
-            reply.header(key, value);
+          // 票据过期时 CDN 会回 412/403：换新票后退回单流重试一次。
+          if (isQuark && (parallel.status === 412 || parallel.status === 403)) {
+            parallel.cancel();
+            headers.Cookie = await refreshQuarkTicket(true);
+          } else {
+            reply.code(parallel.status);
+            for (const [key, value] of Object.entries(parallel.headers)) {
+              reply.header(key, value);
+            }
+            reply.raw.on('close', parallel.cancel);
+            return reply.send(parallel.stream);
           }
-          reply.raw.on('close', parallel.cancel);
-          return reply.send(parallel.stream);
         }
       }
 
@@ -1116,12 +1217,20 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         // 必须走直连优先的上游请求：代理软件没开时，全局 fetch 会直接连不上。
         playTrafficEntry(token).concurrency = 1;
         const upstreamFetch = isQuark ? quarkFetch : mediaFetch;
-        const upstream = await upstreamFetch(target.url, {
-          method: request.method === 'HEAD' ? 'HEAD' : 'GET',
-          headers,
-          redirect: 'follow',
-          signal: AbortSignal.timeout(6 * 60 * 60 * 1000),
-        });
+        const fetchUpstream = () =>
+          upstreamFetch(target.url, {
+            method: request.method === 'HEAD' ? 'HEAD' : 'GET',
+            headers,
+            redirect: 'follow',
+            signal: AbortSignal.timeout(6 * 60 * 60 * 1000),
+          });
+        let upstream = await fetchUpstream();
+        if (isQuark && (upstream.status === 412 || upstream.status === 403)) {
+          // 票据票过期：换新后再试一次，仍失败就原样返回给播放器。
+          upstream.body?.cancel().catch(() => {});
+          headers.Cookie = await refreshQuarkTicket(true);
+          upstream = await fetchUpstream();
+        }
         reply.code(upstream.status);
 
         const contentType = upstream.headers.get('content-type') || '';

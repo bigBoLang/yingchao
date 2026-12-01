@@ -12,7 +12,6 @@ import {
   Terminal,
   Download,
   AlertCircle,
-  Zap,
   Gauge,
 } from 'lucide-react';
 import type { QuarkFile, Resource } from '../types';
@@ -111,22 +110,11 @@ export function PlayerModal({
   const [playUrl, setPlayUrl] = useState('');
   const [playFormat, setPlayFormat] = useState<'hls' | 'video' | undefined>();
   const [directUrl, setDirectUrl] = useState('');
-  const [directHeaders, setDirectHeaders] = useState<Record<string, string>>({});
-  const [line, setLine] = useState<'proxy' | 'direct'>('proxy');
-  const [quality, setQuality] = useState<'transcode' | 'original'>('original');
-  // 分片线路：true = 8MB 大分片（吞吐优先，默认），false = 2MB 小分片（起播快）。
-  const [bulk, setBulk] = useState(true);
-  const [playMeta, setPlayMeta] = useState<{
-    line?: 'transcode' | 'original';
-    driver?: 'tv' | 'pc';
-    resolution?: string;
-  } | null>(null);
   const [resolving, setResolving] = useState(false);
   const [resolveError, setResolveError] = useState('');
   const [netSpeed, setNetSpeed] = useState(0);
   const [netBytes, setNetBytes] = useState(0);
   const [netConcurrency, setNetConcurrency] = useState(0);
-  const [tvReady, setTvReady] = useState(false);
   const [configLoaded, setConfigLoaded] = useState(false);
   const [player, setPlayer] = useState({
     iina: true,
@@ -174,13 +162,9 @@ export function PlayerModal({
   useEffect(() => {
     api<{
       player: typeof player;
-      quarkTv?: { loggedIn: boolean; enabled: boolean; linkMode: 'streaming' | 'download' };
     }>('/api/config')
       .then((data) => {
         setPlayer((current) => ({ ...current, ...data.player }));
-        // 只有 TV 驱动可用时才展示「转码 / 原画」两条线路，否则沿用原有代理/直链。
-        setTvReady(Boolean(data.quarkTv?.enabled));
-        setQuality(data.quarkTv?.linkMode === 'download' ? 'original' : 'transcode');
         setConfigLoaded(true);
       })
       .catch(() => setConfigLoaded(true));
@@ -189,9 +173,6 @@ export function PlayerModal({
   const file = files[selected];
   const shareUrl = resource.url;
   const isMobile = resource.cloudType === 'mobile';
-  const canPickQuality = tvReady && !isMobile && Boolean(file?.fid);
-  // 分片线路只对夸克代理播放有意义，移动云盘走另一套解析。
-  const canPickChunk = !isMobile && Boolean(file?.fid);
   const { ios, android, mac, win } = platform;
 
   useEffect(() => {
@@ -199,8 +180,6 @@ export function PlayerModal({
       setPlayUrl('');
       setPlayFormat(undefined);
       setDirectUrl('');
-      setDirectHeaders({});
-      setPlayMeta(null);
       setResolveError('');
       setResolving(false);
       return;
@@ -209,8 +188,6 @@ export function PlayerModal({
     if (localUrl) {
       setPlayUrl(localUrl);
       setDirectUrl(file.directUrl || '');
-      setDirectHeaders({});
-      setPlayMeta(null);
       setPlayFormat(
         /\.m3u8(\?|$)/i.test(file.directUrl || file.proxyUrl || '') ? 'hls' : 'video',
       );
@@ -222,8 +199,6 @@ export function PlayerModal({
       setPlayUrl('');
       setPlayFormat(undefined);
       setDirectUrl('');
-      setDirectHeaders({});
-      setPlayMeta(null);
       setResolveError('没有拿到文件 ID，请重新解析资源');
       setResolving(false);
       return;
@@ -237,26 +212,21 @@ export function PlayerModal({
     let cancelled = false;
     setPlayUrl('');
     setPlayFormat(undefined);
-    setPlayMeta(null);
     setResolveError('');
     setResolving(true);
     api<{
       proxyUrl?: string;
       directUrl?: string;
-      directHeaders?: Record<string, string>;
       format?: 'hls' | 'video';
-      line?: 'transcode' | 'original';
-      driver?: 'tv' | 'pc';
-      resolution?: string;
     }>(`/api/resources/${resource.id}/play`, {
       method: 'POST',
       body: JSON.stringify({
         fid: file.fid,
         name: file.name,
         size: file.size,
-        line: quality,
-        // 8MB 大分片线路交给服务端按签名 token 处理并发。
-        chunkMb: bulk ? 8 : undefined,
+        // 只保留原画线路：8MB 大分片，由服务端按签名 token 做多线程并发。
+        line: 'original',
+        chunkMb: 8,
       }),
     })
       .then((result) => {
@@ -264,12 +234,6 @@ export function PlayerModal({
         if (!result.proxyUrl) throw new Error('服务端没有返回播放地址');
         setPlayUrl(playAbsoluteUrl(result.proxyUrl));
         setDirectUrl(result.directUrl || '');
-        setDirectHeaders(result.directHeaders || {});
-        setPlayMeta({
-          line: result.line,
-          driver: result.driver,
-          resolution: result.resolution,
-        });
         setPlayFormat(
           result.format || (/\.m3u8(\?|$)/i.test(result.proxyUrl) ? 'hls' : 'video'),
         );
@@ -286,7 +250,7 @@ export function PlayerModal({
     return () => {
       cancelled = true;
     };
-  }, [file?.fid, file?.proxyUrl, file?.directUrl, resource.id, quality, bulk, configLoaded]);
+  }, [file?.fid, file?.proxyUrl, file?.directUrl, resource.id, configLoaded]);
 
   // 从代理播放地址里取 token，用于查询服务端实时流量。
   const playToken = useMemo(() => {
@@ -301,7 +265,7 @@ export function PlayerModal({
 
   useEffect(() => {
     // HLS 由多个分片 token 组成，这里只统计单文件的代理播放。
-    if (!playToken || line !== 'proxy' || playFormat === 'hls') {
+    if (!playToken || playFormat === 'hls') {
       setNetSpeed(0);
       setNetBytes(0);
       setNetConcurrency(0);
@@ -327,9 +291,9 @@ export function PlayerModal({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [playToken, line, playFormat]);
+  }, [playToken, playFormat]);
 
-  const lineUrl = line === 'direct' && directUrl ? directUrl : playUrl;
+  const lineUrl = playUrl;
   const protocols = useMemo<Record<PlayerKey, string>>(
     () => ({
       iina: lineUrl ? `iina://weblink?url=${encodeURIComponent(lineUrl)}` : '',
@@ -364,15 +328,12 @@ export function PlayerModal({
     tryOpenProtocol(protocolUrl, download.url, playerKey);
   }, []);
 
-  const headerFieldValue = Object.entries(directHeaders)
-    .map(([key, value]) => `${key}: ${value}`)
-    .join(',');
-  const mpvCommand = directUrl
-    ? headerFieldValue
-      ? `mpv --http-header-fields="${headerFieldValue}" "${directUrl}"`
-      : `mpv "${directUrl}"`
+  // 外部播放器走本机代理地址：代理会把一个 Range 拆成多连接并发拉取，
+  // 单靠播放器直连 CDN 只有一条连接，4K 原盘的瞬时码率根本喂不满。
+  // 同时给 mpv 一份大缓存参数，提前吃进 60 秒 / 512MB，抗住码率尖峰。
+  const mpvCommand = playUrl
+    ? `mpv --cache=yes --demuxer-max-bytes=512MiB --demuxer-readahead-secs=60 --hwdec=auto-safe "${playUrl}"`
     : '';
-  const showDirect = line === 'direct' && Boolean(directUrl);
   const defaultPlayer = player.defaultExternal || 'browser';
   // 配置了默认外部播放器时，解析完直链直接调起它，页面内不再重复拉流。
   const [forceBrowser, setForceBrowser] = useState(false);
@@ -388,7 +349,7 @@ export function PlayerModal({
   useEffect(() => {
     // 等 /api/config 拿到真实的默认播放器后再判断，避免先用占位值误调起。
     if (!configLoaded) return;
-    if (!lineUrl || showDirect) return;
+    if (!lineUrl) return;
     if (!isExternalPlayer(defaultPlayer)) return;
     if (autoOpenedUrl.current === lineUrl) return;
     autoOpenedUrl.current = lineUrl;
@@ -399,7 +360,33 @@ export function PlayerModal({
     }
     const protocol = protocols[defaultPlayer];
     if (protocol) handlePlayerClick(defaultPlayer, protocol);
-  }, [lineUrl, showDirect, defaultPlayer, protocols, handlePlayerClick, mpvCommand, playUrl, configLoaded]);
+  }, [lineUrl, defaultPlayer, protocols, handlePlayerClick, mpvCommand, playUrl, configLoaded]);
+
+  // 导出 .strm 到媒体库目录：Emby 扫描后即可直接播放（地址长期有效）。
+  const exportStrm = async () => {
+    if (!file?.fid) {
+      toast.push('请先选择一个视频文件', 'error');
+      return;
+    }
+    try {
+      const result = await api<{ ok?: boolean; path?: string; error?: string }>('/api/strm/export', {
+        method: 'POST',
+        body: JSON.stringify({
+          resourceId: resource.id,
+          fid: file.fid,
+          name: file.name,
+          size: file.size,
+          title: subject?.title || resource.title,
+          year: resource.year,
+          mediaType: resource.mediaType,
+        }),
+      });
+      if (result.error) throw new Error(result.error);
+      toast.push(`已写入 ${result.path || '媒体库'}`, 'success');
+    } catch (error) {
+      toast.push(error instanceof Error ? error.message : '导出失败', 'error');
+    }
+  };
 
   const saveDefaultPlayer = async (value: string) => {
     const next = { ...player, defaultExternal: value };
@@ -430,7 +417,7 @@ export function PlayerModal({
         <div className="player-footer">
           <span>
             <Server size={14} />
-            {showDirect ? '直链线路：流量直连网盘 CDN，不经本机代理' : '播放地址经由本机代理转发，服务关闭后将失效'}
+            播放地址经由本机代理转发，服务关闭后将失效
           </span>
           {resource.password ? <span className="password-chip">提取码 {resource.password}</span> : null}
         </div>
@@ -438,106 +425,41 @@ export function PlayerModal({
     >
       <div className="player-layout">
         <div className="player-main">
-          {canPickQuality || canPickChunk || directUrl ? (
+          {playUrl ? (
             <div className="player-lines">
-              {/* 三组互相独立：画质决定拿哪个文件，分片决定怎么并发拉，通道决定走不走本机代理。 */}
-              {canPickQuality ? (
+              <span className="line-group">画质</span>
+              <span className="chip active">原画</span>
+              {playFormat !== 'hls' ? (
                 <>
-                  <span className="line-group">画质</span>
-                  <button
-                    type="button"
-                    className={`chip ${quality === 'original' ? 'active' : ''}`}
-                    onClick={() => setQuality('original')}
+                  <span
+                    className="line-hint"
+                    title={netBytes ? `本次已接收 ${formatBytes(netBytes)}` : undefined}
                   >
-                    原画（原文件）
-                  </button>
-                  <button
-                    type="button"
-                    className={`chip ${quality === 'transcode' ? 'active' : ''}`}
-                    onClick={() => setQuality('transcode')}
-                  >
-                    TV 转码（起播快）
-                  </button>
+                    <Gauge size={12} />
+                    网速{' '}
+                    {netSpeed > 0
+                      ? `${(netSpeed / 1048576).toFixed(1)} MB/s · ${Math.round((netSpeed * 8) / 1e6)} Mbps`
+                      : netBytes > 0
+                        ? '0 MB/s'
+                        : '统计中…'}
+                  </span>
+                  <span className="line-hint">
+                    线程数 {netConcurrency > 0 ? `${netConcurrency} 路` : '—'}
+                  </span>
                 </>
-              ) : null}
-              {canPickChunk && line === 'proxy' ? (
-                <>
-                  <span className="line-group">分片</span>
-                  <button
-                    type="button"
-                    className={`chip ${bulk ? 'active' : ''}`}
-                    title="8MB 大分片，4~8 路自适应并发，吞吐优先"
-                    onClick={() => setBulk(true)}
-                  >
-                    8M · 推荐
-                  </button>
-                  <button
-                    type="button"
-                    className={`chip ${bulk ? '' : 'active'}`}
-                    title="2MB 小分片，首屏回数据更快"
-                    onClick={() => setBulk(false)}
-                  >
-                    2M · 起播快
-                  </button>
-                </>
-              ) : null}
-              {directUrl ? (
-                <>
-                  <span className="line-group">通道</span>
-                  <button
-                    type="button"
-                    className={`chip ${line === 'proxy' ? 'active' : ''}`}
-                    onClick={() => setLine('proxy')}
-                  >
-                    代理（经服务器）
-                  </button>
-                  <button
-                    type="button"
-                    className={`chip ${line === 'direct' ? 'active' : ''}`}
-                    title={directUrl}
-                    onClick={() => setLine('direct')}
-                  >
-                    直链（不经服务器）
-                  </button>
-                </>
-              ) : null}
-              {canPickQuality && playMeta?.line ? (
-                <span className="line-hint" title={directUrl}>
-                  实际线路：
-                  {playMeta.line === 'original'
-                    ? '原画 · 原文件'
-                    : `TV 转码${playMeta.resolution ? ` · ${playMeta.resolution.toUpperCase()}` : ''}`}
-                  {playMeta.driver === 'pc' ? '（PC 直链）' : '（TV 直链）'}
-                </span>
-              ) : null}
-              {line === 'proxy' && playToken && playFormat !== 'hls' ? (
-                <span
-                  className="line-hint"
-                  title={netBytes ? `本次已接收 ${formatBytes(netBytes)}` : undefined}
-                >
-                  <Gauge size={12} />
-                  网速{' '}
-                  {netSpeed > 0
-                    ? `${(netSpeed / 1048576).toFixed(1)} MB/s · ${Math.round((netSpeed * 8) / 1e6)} Mbps`
-                    : netBytes > 0
-                      ? '0 MB/s'
-                      : '统计中…'}
-                  {netConcurrency > 0 ? ` · ${netConcurrency} 路` : ''}
-                </span>
               ) : null}
             </div>
           ) : null}
 
-          {showDirect ? (
-            <div className="player-placeholder">
-              <Zap size={34} />
-              <p>直链线路已就绪</p>
-              <span>
-                流量直接走网盘 CDN，不经过影巢服务器，但只有一条连接、没有并发加速；
-                浏览器和 VLC / IINA 无法携带防盗链请求头，请用下方「MPV 命令」在终端播放。
+          {playUrl && !autoExternal && /\.(mkv|iso|m2ts|ts)$/i.test(file?.name || '') ? (
+            <div className="player-lines">
+              <span className="line-hint">
+                浏览器通常解不了 MKV / H.265 原盘，卡顿或黑屏时请用下方的 IINA、MPV 或 VLC 播放
               </span>
             </div>
-          ) : playUrl && autoExternal ? (
+          ) : null}
+
+          {playUrl && autoExternal ? (
             <div className="player-placeholder">
               <ExternalLink size={34} />
               <p>
@@ -589,27 +511,20 @@ export function PlayerModal({
           )}
 
           <div className="player-actions">
-            {showDirect ? (
-              <>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => copy(directUrl, '直链已复制')}>
-                  {copied ? <Check size={15} /> : <Copy size={15} />}
-                  复制直链
-                </button>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => copy(mpvCommand, '已复制 MPV 命令')}>
-                  <Terminal size={15} />
-                  MPV 命令
-                </button>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => copy(headerFieldValue, '已复制请求头')}>
-                  <Server size={15} />
-                  复制请求头
-                </button>
-              </>
-            ) : null}
-            {lineUrl && !showDirect ? (
+            {lineUrl ? (
               <>
                 <button type="button" className="btn btn-ghost btn-sm" onClick={() => copy(lineUrl, '播放地址已复制')}>
                   {copied ? <Check size={15} /> : <Copy size={15} />}
                   复制直链
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => void exportStrm()}
+                  title="写入 Emby 媒体库目录（~/Movies/CineNest），地址长期有效"
+                >
+                  <FolderOpen size={15} />
+                  导出到媒体库
                 </button>
                 {!ios && !android ? (
                   <>
@@ -676,7 +591,7 @@ export function PlayerModal({
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
-                        onClick={() => copy(showDirect ? mpvCommand : `mpv "${playUrl}"`, '已复制 MPV 命令')}
+                        onClick={() => copy(mpvCommand || `mpv "${playUrl}"`, '已复制 MPV 命令')}
                       >
                         <Terminal size={15} />
                         MPV 命令
@@ -760,7 +675,7 @@ export function PlayerModal({
               <FolderOpen size={15} />
               打开原分享
             </a>
-            {lineUrl && !showDirect ? (
+            {lineUrl ? (
               <label className="player-default-pick" title="选定后，以后点击播放会直接用这个播放器打开">
                 <span>默认播放器</span>
                 <select

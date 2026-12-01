@@ -157,28 +157,80 @@ export function normalizeText(value: string): string {
     .trim();
 }
 
-export function titleMatchScore(query: string, title: string): number {
+// 网盘分享标题里的画质/编码词会把片名和数字粘在一起（例如「流浪地球2 4K」，
+// 归一化后会变成「流浪地球24k」），做续集判断前先把这些噪声去掉。
+const QUALITY_NOISE_RE =
+  /\b(?:4k|8k|2160p|1080p|1080i|720p|480p|hdr10\+?|hdr|dolby\s*vision|dv|remux|blu-?ray|web-?dl|webrip|hdtv|x26[45]|h26[45]|hevc|avc|aac|ac3|dts(?:-hd)?|atmos|truehd|60帧|120帧|高码|高帧|蓝光|原盘)\b/gi;
+
+function stripQualityNoise(text: string): string {
+  return (text || '').replace(QUALITY_NOISE_RE, ' ').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * 判断标题是不是同一部作品的「另一部」：片名后直接跟序号（流浪地球 → 流浪地球2），
+ * 或「第 2 部 / 第 2 季」。查询本身带序号时不判断，避免把「流浪地球2」的搜索结果误杀。
+ */
+export function isOtherPart(query: string, title: string): boolean {
+  if (/\d\s*$/.test(normalizeText(query))) return false;
+  const raw = stripQualityNoise(title);
+  const q = stripQualityNoise(query);
+  if (!q) return false;
+  const lower = raw.toLowerCase();
+  if (lower.startsWith(q.toLowerCase())) return hasOtherPartSuffix(raw.slice(q.length));
+  // 标题常以《【[ 等装饰开头，去掉后再判断一次。
+  const core = raw.replace(/^[\s《【[（("'“”·:：\-—_]+/, '');
+  if (!core.toLowerCase().startsWith(q.toLowerCase())) return false;
+  return hasOtherPartSuffix(core.slice(q.length));
+}
+
+function hasOtherPartSuffix(rest: string): boolean {
+  const numbered = rest.match(/^[\s·:：\-—_]*(\d{1,2})(?!\d|[kpKP])/);
+  if (numbered) {
+    const part = Number(numbered[1]);
+    if (part >= 2 && part <= 30) return true;
+  }
+  return /^[\s·:：\-—_]*第\s*([2-9]|[二三四五六七八九十])\s*[部季]/.test(rest);
+}
+
+export function titleMatchScore(query: string, title: string, year?: string): number {
   const q = normalizeText(query);
   const t = normalizeText(title);
   if (!q || !t) return 0;
-  if (t.includes(q)) return 1;
-  const tokens = (query || '')
-    .split(/\s+/)
-    .map(normalizeText)
-    .filter((token) => token.length > 1);
-  if (!tokens.length) return 0;
-  let matched = 0;
-  let importantMatched = 0;
-  for (const token of tokens) {
-    if (t.includes(token)) {
-      matched++;
-      if (token.length >= 3) importantMatched++;
+
+  let score = 0;
+  if (t.includes(q)) {
+    // 片名命中，但如果是续集/番外篇就大幅降权；年份不符再补一刀。
+    score = isOtherPart(query, title) ? 0.25 : 1;
+  } else {
+    const tokens = (query || '')
+      .split(/\s+/)
+      .map(normalizeText)
+      .filter((token) => token.length > 1);
+    if (!tokens.length) return 0;
+    let matched = 0;
+    let importantMatched = 0;
+    for (const token of tokens) {
+      if (t.includes(token)) {
+        matched++;
+        if (token.length >= 3) importantMatched++;
+      }
     }
+    const base = matched / tokens.length;
+    score = Math.min(1, base * 0.85 + importantMatched * 0.05);
   }
-  const base = matched / tokens.length;
-  const year = (query.match(/\b(19|20)\d{2}\b/) || [])[0];
-  const yearBonus = year && t.includes(year) ? 0.15 : 0;
-  return Math.min(1, base * 0.85 + importantMatched * 0.05 + yearBonus);
+
+  // 查询本身带序号（如「流浪地球2」）时，别把年份里的 2 当成序号命中。
+  if (/\d\s*$/.test(q)) {
+    const withoutYear = t.replace(/(?:19|20)\d{2}/g, '');
+    if (!withoutYear.includes(q)) score = Math.min(score, 0.4);
+  }
+
+  // 年份只做增减权，不直接淘汰：很多分享标题根本不写年份。
+  if (year) {
+    const years = t.match(/(?:19|20)\d{2}/g);
+    if (years?.length) score += years.includes(String(year)) ? 0.1 : -0.4;
+  }
+  return Math.max(0, Math.min(1, score));
 }
 
 export function hashShort(value: string, length = 12): string {

@@ -85,6 +85,7 @@ export async function runChannelSearches(
 export function dedupeLinks(
   results: ChannelSearchResult[],
   query: string,
+  opts: { year?: string } = {},
 ): Array<{ link: NormalizedLink; score: number }> {
   const map = new Map<string, { link: NormalizedLink; score: number }>();
   for (const result of results) {
@@ -94,7 +95,7 @@ export function dedupeLinks(
       const score =
         typeof rawScore === 'number' && rawScore > 0
           ? rawScore
-          : titleMatchScore(query, link.title);
+          : titleMatchScore(query, link.title, opts.year);
       const existing = map.get(key);
       if (!existing) {
         map.set(key, { link, score });

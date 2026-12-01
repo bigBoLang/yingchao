@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { EnvHttpProxyAgent, setGlobalDispatcher } from 'undici';
 import dotenv from 'dotenv';
 
@@ -88,6 +89,8 @@ export const config = {
   autoLanRedirect: process.env.AUTO_LAN_REDIRECT !== 'false',
   // 有多块网卡时可手动指定局域网地址，不填则自动选择 en0 / 192.168.x
   lanIp: process.env.LAN_IP || '',
+  // Emby 媒体库目录：导出 .strm 时写到这里
+  strmDir: process.env.STRM_DIR || path.join(os.homedir(), 'Movies', 'CineNest'),
   userAgent:
     process.env.USER_AGENT ||
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',

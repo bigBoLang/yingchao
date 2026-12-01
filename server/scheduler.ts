@@ -12,6 +12,7 @@ import {
 } from './db.js';
 import { refreshAllCollections } from './douban.js';
 import { searchSubjectResources } from './services/search.js';
+import { startPansou } from './services.js';
 import { validateStaleResources } from './validator.js';
 import { probePlaySpeed, type ProbeResult } from './speed-probe.js';
 
@@ -210,6 +211,12 @@ export async function runJob(
 async function tick(): Promise<void> {
   const runtime = getRuntimeSettings();
   if (!runtime.schedulerEnabled) return;
+
+  // PanSou 是本机检索的单点：被关掉或崩溃后，所有网盘渠道都会 fetch failed。
+  // startPansou() 只在端口关着且启用自动启动时才真正拉起进程，这里每轮巡检一次。
+  void startPansou().catch((error) => {
+    console.error('[scheduler] PanSou 守护失败：', error);
+  });
 
   const stats = getStats();
   if (stats.subjects === 0 || due('collections', config.collectionRefreshHours)) {

@@ -8,12 +8,16 @@ import { quarkFetch as fetch } from './direct-fetch.js';
 // 2MB 能把间隔压到 1.5 秒左右，吞吐基本不变，内存占用也更低。
 const DEFAULT_CHUNK_SIZE = 2 * 1024 * 1024;
 const DEFAULT_CONCURRENCY = 4;
-// 实测并发 4~6 路最合适，8 路以上收益下降甚至更慢；
-// 播放时在 4~8 之间按实际吞吐动态调整。
+// 夸克对非会员是「单连接限速」，聚合带宽随连接数缓慢上升：
+// 实测 8 路约 17Mbps、16 路约 21Mbps、24 路约 26Mbps，再往上开始出现连接超时。
+// 所以区间放宽到 4~16，按实际吞吐动态调整，失败时继续降档保稳。
 const MIN_CONCURRENCY = 4;
-const MAX_CONCURRENCY = 8;
+const MAX_CONCURRENCY = 16;
 const INITIAL_CONCURRENCY = 6;
-const ADAPT_INTERVAL_MS = 3000;
+const ADAPT_INTERVAL_MS = 1500;
+// 预取缓冲的硬上限：不管开多少路，未消费的分片总字节数不超过这个值。
+// 8MB 分片时约等于 8 块在飞，实测仍能跑满双链（~100Mbps），但内存从 100MB+ 降到 ~70MB。
+const PREFETCH_BUDGET_BYTES = 64 * 1024 * 1024;
 const CHUNK_TIMEOUT_MS = 120000;
 // 首块只用 512KB：原来要等整块 8MB 下完才回数据，起播会卡好几秒。
 const FIRST_CHUNK_SIZE = 512 * 1024;
@@ -27,6 +31,8 @@ export interface QuarkRangeStream {
 
 interface OpenQuarkRangeStreamOptions {
   url: string;
+  /** 备用直链（同内容）：分片会轮流分给它们，用来叠加两条 CDN 的带宽。 */
+  urls?: string[];
   headers: Record<string, string>;
   range?: string;
   signal: AbortSignal;
@@ -79,6 +85,9 @@ export async function openQuarkRangeStream(
         Math.max(options.concurrency || INITIAL_CONCURRENCY, MIN_CONCURRENCY),
         MAX_CONCURRENCY,
       );
+  // 按预算反推最多能同时挂几个分片（含正在消费的那一块）。
+  const budgetSlots = Math.max(2, Math.floor(PREFETCH_BUDGET_BYTES / chunkSize) + 1);
+  limit = Math.min(limit, budgetSlots);
   const firstSize = Math.min(chunkSize, FIRST_CHUNK_SIZE);
   // 小于首块的 Range 直接走单流，避免为几百 KB 数据额外建连。
   if (parsed.end != null && parsed.end - parsed.start + 1 < firstSize) return null;
@@ -91,8 +100,12 @@ export async function openQuarkRangeStream(
     options.signal.removeEventListener('abort', onAbort);
   };
 
-  async function fetchChunk(start: number, end: number): Promise<Response> {
-    const response = await fetch(options.url, {
+  // 主链 + 备用链：同一份文件的多个 CDN 入口，按分片轮流使用。
+  const urls = options.urls?.filter(Boolean).length ? options.urls.filter(Boolean) : [options.url];
+  let urlCursor = 0;
+
+  async function fetchChunk(url: string, start: number, end: number): Promise<Response> {
+    const response = await fetch(url, {
       headers: {
         ...options.headers,
         Range: `bytes=${start}-${end}`,
@@ -133,7 +146,7 @@ export async function openQuarkRangeStream(
       parsed.end ?? firstStart + firstSize - 1,
       firstStart + firstSize - 1,
     );
-    const firstResponse = await fetchChunk(firstStart, firstEnd);
+    const firstResponse = await fetchChunk(urls[0], firstStart, firstEnd);
     const total = parseTotal(firstResponse.headers.get('content-range'));
     if (!total || firstStart >= total) {
       await firstResponse.body?.cancel().catch(() => {});
@@ -168,6 +181,7 @@ export async function openQuarkRangeStream(
     }
 
     const pending = new Map<number, Promise<Buffer>>();
+    let pendingBytes = firstBuffer.length;
     let nextStart = firstStart + firstExpected;
     // 采样窗口内失败的分片数，用于触发降并发。
     let failedChunks = 0;
@@ -175,12 +189,15 @@ export async function openQuarkRangeStream(
     const schedule = (start: number) => {
       const chunkEnd = Math.min(start + chunkSize - 1, end);
       const expected = chunkEnd - start + 1;
-      // CDN 偶发断流会让整条播放中断；单块失败时重试一次，尽量不打断播放。
+      // 每个分片换一条链，让两条 CDN 同时出力。
+      const primary = urlCursor++ % urls.length;
+      // CDN 偶发断流会让整条播放中断；单块失败时换一条链重试一次。
       const fetchWithRetry = async (): Promise<Buffer> => {
         let lastError: unknown;
         for (let attempt = 0; attempt < 2; attempt++) {
+          const url = urls[(primary + attempt) % urls.length];
           try {
-            const response = await fetchChunk(start, chunkEnd);
+            const response = await fetchChunk(url, start, chunkEnd);
             return await readBody(response, expected);
           } catch (error) {
             lastError = error;
@@ -196,11 +213,16 @@ export async function openQuarkRangeStream(
       // Node 把它当成未处理的 Promise rejection。真正消费时仍会抛出。
       promise.catch(() => {});
       pending.set(start, promise);
+      pendingBytes += expected;
     };
 
     // 工作槽位 = 正在消费的 1 块 + 预取的分片；按当前 limit 补齐。
     const fill = () => {
-      while (nextStart <= end && pending.size < Math.max(1, limit - 1)) {
+      while (
+        nextStart <= end &&
+        pending.size < Math.max(1, limit - 1) &&
+        pendingBytes < PREFETCH_BUDGET_BYTES
+      ) {
         schedule(nextStart);
         nextStart += chunkSize;
       }
@@ -225,7 +247,7 @@ export async function openQuarkRangeStream(
         const previousLimit = limit;
         if (failedChunks > 0) {
           limit = Math.max(MIN_CONCURRENCY, limit - 1);
-        } else if (lastSpeed > 0 && speed > lastSpeed * 1.2) {
+        } else if (lastSpeed > 0 && speed > lastSpeed * 1.08) {
           limit = Math.min(MAX_CONCURRENCY, limit + 1);
         } else if (lastSpeed > 0 && speed < lastSpeed * 0.85) {
           limit = Math.max(MIN_CONCURRENCY, limit - 1);
@@ -247,6 +269,7 @@ export async function openQuarkRangeStream(
           if (!promise) throw new Error('缺少分段数据');
           const buffer = await promise;
           pending.delete(position);
+          pendingBytes -= buffer.length;
           yield buffer;
           position += buffer.length;
           consumed += buffer.length;

@@ -1135,6 +1135,8 @@ function ensureQqpdMobileChannel(): void {
 
 // 这些渠道是后来新增的。用一次性 setting 补齐已有数据库，
 // 之后用户手动删除也不会在每次启动时被重新创建。
+// 注意：公共渠道（L9、小云、盘万搜、QuarkPanSo）默认不再自动创建，
+// 因公共接口普遍不可用（频控/反爬/解析失效），建议仅依赖 PanSou 自建源。
 function ensureExtraChannels(): void {
   if (getSetting<boolean>('extra_channels_seeded_v2')) return;
   const seeds: Array<{
@@ -1190,14 +1192,15 @@ function ensureExtraChannels(): void {
         timeoutMs: 20000,
       },
     },
+    // 公共渠道默认禁用（skip: true），如需使用请在设置页手动新增
     {
       id: 'l9-default',
       name: 'L9 网盘搜索',
       type: 'http',
       baseUrl: config.l9BaseUrl,
-      enabled: true,
+      enabled: false,
       priority: 30,
-      skip: !config.enableL9,
+      skip: true,
       config: {
         search: {
           method: 'GET',
@@ -1220,9 +1223,9 @@ function ensureExtraChannels(): void {
       name: '小云搜索（YunSo）',
       type: 'yunso',
       baseUrl: config.yunsoBaseUrl,
-      enabled: true,
+      enabled: false,
       priority: 31,
-      skip: !config.enableYunso,
+      skip: true,
       config: { maxResults: 60, timeoutMs: 12000, playableCloudTypes: ['mobile', 'quark'] },
     },
     {
@@ -1230,9 +1233,9 @@ function ensureExtraChannels(): void {
       name: '盘万搜（PanWS）',
       type: 'panws',
       baseUrl: config.panwsBaseUrl,
-      enabled: true,
+      enabled: false,
       priority: 32,
-      skip: !config.enablePanws,
+      skip: true,
       config: { maxResults: 40, timeoutMs: 12000, playableCloudTypes: ['mobile', 'quark'] },
     },
     {
@@ -1240,9 +1243,9 @@ function ensureExtraChannels(): void {
       name: 'QuarkPanSo',
       type: 'quarkpanso',
       baseUrl: config.quarkpansoBaseUrl,
-      enabled: true,
+      enabled: false,
       priority: 33,
-      skip: !config.enableQuarkPanSo,
+      skip: true,
       config: {
         size: 15,
         timeoutMs: 15000,

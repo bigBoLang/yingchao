@@ -12,7 +12,8 @@
     "build:web": "vite build",
     "build:server": "tsup server/index.ts --format esm --platform node --target node22 --out-dir dist-server --clean --sourcemap --external better-sqlite3",
     "start": "node -r dotenv/config dist-server/index.js",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json",
+    "rescore": "tsx scripts/recompute-match-scores.ts"
   },
   "dependencies": {
     "@fastify/cookie": "^11.1.3",

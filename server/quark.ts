@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { config } from './config.js';
 import { quarkFetch as fetch } from './direct-fetch.js';
-import { getAppSecret, getSetting } from './db.js';
+import { getAppSecret, getSetting, setSetting } from './db.js';
 import { isQuarkTvEnabled, resolveQuarkTvPlayUrl } from './quark-tv.js';
 import type { QuarkFile, QuarkResolveResult, Resource } from './types.js';
 
@@ -35,6 +35,43 @@ export function parseQuarkShare(url: string, password = ''): QuarkShareRef | nul
 
 export function getQuarkCookie(): string {
   return String(getSetting<string>('quark_cookie') || config.quarkCookie || '');
+}
+
+// 夸克 CDN 会校验 Cookie 里的 __puus 会话票据（约 3 小时过期）。
+// 票据过期后说明 Cookie「看起来没问题」，但直链一律返回 412 Precondition Failed。
+// 剥离旧票据后打一次 config 接口就能换到新票据，顺手写回设置。
+let puusRefreshedAt = 0;
+const PUUS_TTL_MS = 2 * 60 * 60 * 1000;
+
+export async function refreshQuarkTicket(force = false): Promise<string> {
+  const cookie = getQuarkCookie();
+  if (!cookie) return cookie;
+  if (!force && puusRefreshedAt && Date.now() - puusRefreshedAt < PUUS_TTL_MS) {
+    return cookie;
+  }
+  try {
+    const stripped = cookie
+      .split(';')
+      .map((item) => item.trim())
+      .filter((item) => item && !item.startsWith('__puus='))
+      .join('; ');
+    const response = await fetch(`${QUARK_API}/config?pr=ucpro&fr=pc&uc_param_str=`, {
+      headers: quarkHeaders(stripped),
+      signal: AbortSignal.timeout(15000),
+    });
+    const setCookies = (response.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie?.() || [];
+    const puus = setCookies
+      .map((line) => line.match(/(?:^|;\s*)__puus=([^;]+)/)?.[1] || '')
+      .find(Boolean);
+    if (!puus) return cookie;
+    const next = `${stripped}; __puus=${puus}`;
+    setSetting('quark_cookie', next);
+    puusRefreshedAt = Date.now();
+    return next;
+  } catch {
+    // 换票失败时沿用旧 Cookie，交给调用方按 412 处理。
+    return cookie;
+  }
 }
 
 function quarkHeaders(cookie = ''): Record<string, string> {
@@ -173,7 +210,9 @@ async function fetchShareDetail(
   return body.data?.list || [];
 }
 
-const QUARK_SAVE_FOLDER = '影巢播放缓存';
+// 转存目录名可用环境变量覆盖：同一账号跑多个影巢实例时，各用各的目录，
+// 避免一个实例清理缓存时把另一个实例正在播的文件删掉。
+const QUARK_SAVE_FOLDER = process.env.QUARK_SAVE_FOLDER || '影巢播放缓存';
 const QUARK_ELECTRON_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.56 Chrome/100.0.4896.160 Electron/18.3.5.12-a038f7b798 Safari/537.36 Channel/pckk_other_ch';
 
@@ -591,6 +630,8 @@ const playUrlCache = new Map<
     driver: 'tv' | 'pc';
     line: QuarkPlayLine;
     resolution?: string;
+    /** 备用直链（TV 下载接口），和主链指向同一份原始字节，用于分片并发。 */
+    alts?: string[];
     expires: number;
   }
 >();
@@ -629,6 +670,7 @@ export async function resolveQuarkFileDownload(options: {
 }): Promise<{
   proxyUrl: string;
   directUrl: string;
+  altUrls?: string[];
   savedFid: string;
   reused: boolean;
   driver: 'tv' | 'pc';
@@ -698,8 +740,10 @@ export async function resolveQuarkFileDownload(options: {
         options.meta,
         options.chunkMb,
         options.single,
+        cachedPlay.alts,
       ),
       directUrl: cachedPlay.url,
+      altUrls: cachedPlay.alts || [],
       savedFid: saved.fid,
       reused: saved.reused,
       driver: cachedPlay.driver,
@@ -707,7 +751,8 @@ export async function resolveQuarkFileDownload(options: {
       ...(cachedPlay.resolution ? { resolution: cachedPlay.resolution } : {}),
     };
   }
-  let directUrl = '';
+  let tvUrl = '';
+  let pcUrl = '';
   let driver: 'tv' | 'pc' = 'tv';
   let resolution = '';
   if (isQuarkTvEnabled()) {
@@ -717,28 +762,48 @@ export async function resolveQuarkFileDownload(options: {
         line === 'original' ? 'download' : 'streaming',
         options.tvResolution,
       );
-      directUrl = tv.url;
+      tvUrl = tv.url;
       resolution = tv.resolution || '';
     } catch {
-      directUrl = '';
+      tvUrl = '';
     }
   }
-  if (!directUrl) {
-    directUrl = await getFileDownloadUrl(saved.fid, cookie);
-    driver = 'pc';
+  // PC 直链和 TV 下载直链指向同一个文件的同一段原始字节（可用 MD5 校验），
+  // 所以原画线路可以两条链一起拉分片，把单账号的带宽叠加起来。
+  try {
+    pcUrl = await getFileDownloadUrl(saved.fid, cookie);
+  } catch (error) {
+    if (!tvUrl) throw error;
   }
+  const directUrl = pcUrl || tvUrl;
+  if (!directUrl) throw new Error('夸克没有返回播放直链');
+  if (!pcUrl) driver = 'tv';
+  const alts =
+    line === 'original'
+      ? [tvUrl, pcUrl].filter((item, index, list) => item && item !== directUrl && list.indexOf(item) === index)
+      : [];
   playUrlCache.set(playKey, {
     fid: saved.fid,
     url: directUrl,
     driver,
     line,
     ...(resolution ? { resolution } : {}),
+    ...(alts.length ? { alts } : {}),
     expires: Date.now() + PLAY_URL_TTL_MS,
   });
   pruneCache(playUrlCache, 500);
   return {
-    proxyUrl: signPlayUrl(directUrl, 'https://pan.quark.cn/', 6 * 3600, options.meta, options.chunkMb, options.single),
+    proxyUrl: signPlayUrl(
+      directUrl,
+      'https://pan.quark.cn/',
+      6 * 3600,
+      options.meta,
+      options.chunkMb,
+      options.single,
+      alts,
+    ),
     directUrl,
+    altUrls: alts,
     savedFid: saved.fid,
     reused: saved.reused,
     driver,
@@ -832,6 +897,8 @@ export function signPlayUrl(
   chunkMb?: number,
   /** 标记为单流播放（TVBox 等外部客户端用），播放代理不再拆并发分片。 */
   single = false,
+  /** 备用直链：和主链同内容，播放代理会把分片轮流分给它们。 */
+  alts: string[] = [],
 ): string {
   const payload = JSON.stringify({
     u: url,
@@ -841,6 +908,7 @@ export function signPlayUrl(
     // 分片大小随 token 一起签名：播放时按签名值决定并发拉流的分块策略。
     ...(chunkMb ? { c: chunkMb } : {}),
     ...(single ? { s: 1 } : {}),
+    ...(alts.length ? { a: alts } : {}),
   });
   const encoded = Buffer.from(payload).toString('base64url');
   const signature = crypto
@@ -927,6 +995,7 @@ export function verifyPlayToken(
   meta?: PlayTokenMeta;
   chunkMb?: number;
   single?: boolean;
+  alts?: string[];
 } | null {
   if (token.startsWith('s.')) {
     const id = token.slice(2);
@@ -955,6 +1024,7 @@ export function verifyPlayToken(
       m?: PlayTokenMeta;
       c?: number;
       s?: number;
+      a?: string[];
     };
     if (!payload.u || !payload.e || payload.e < Math.floor(Date.now() / 1000)) return null;
     return {
@@ -963,7 +1033,47 @@ export function verifyPlayToken(
       ...(payload.m ? { meta: payload.m } : {}),
       ...(typeof payload.c === 'number' && payload.c > 0 ? { chunkMb: payload.c } : {}),
       ...(payload.s === 1 ? { single: true } : {}),
+      ...(Array.isArray(payload.a) ? { alts: payload.a.filter((x) => typeof x === 'string') } : {}),
     };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 长期有效的播放 key：给 Emby 的 .strm 用。
+ * 和 /api/play 的 token 不同，这里只签「资源 + 文件」，每次访问再重新解析直链，
+ * 所以夸克直链过期也不影响，strm 文件可以一直用。
+ */
+export function signStreamKey(
+  payload: { r: string; f: string; n?: string; s?: number },
+  ttlSeconds = 365 * 24 * 3600,
+): string {
+  const body = JSON.stringify({ ...payload, e: Math.floor(Date.now() / 1000) + ttlSeconds });
+  const encoded = Buffer.from(body).toString('base64url');
+  const signature = crypto.createHmac('sha256', getAppSecret()).update(encoded).digest('base64url');
+  return `${encoded}.${signature}`;
+}
+
+export function verifyStreamKey(
+  key: string,
+): { r: string; f: string; n?: string; s?: number } | null {
+  const [encoded, signature] = key.split('.');
+  if (!encoded || !signature) return null;
+  const expected = crypto.createHmac('sha256', getAppSecret()).update(encoded).digest('base64url');
+  const a = Buffer.from(signature);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as {
+      r?: string;
+      f?: string;
+      n?: string;
+      s?: number;
+      e?: number;
+    };
+    if (!payload.r || !payload.f || !payload.e || payload.e < Math.floor(Date.now() / 1000)) return null;
+    return { r: payload.r, f: payload.f, n: payload.n, s: payload.s };
   } catch {
     return null;
   }
