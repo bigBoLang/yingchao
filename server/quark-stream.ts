@@ -12,8 +12,8 @@ const DEFAULT_CONCURRENCY = 4;
 // 实测 8 路约 17Mbps、16 路约 21Mbps、24 路约 26Mbps，再往上开始出现连接超时。
 // 所以区间放宽到 4~16，按实际吞吐动态调整，失败时继续降档保稳。
 const MIN_CONCURRENCY = 4;
-const MAX_CONCURRENCY = 16;
-const INITIAL_CONCURRENCY = 6;
+const MAX_CONCURRENCY = 4;
+const INITIAL_CONCURRENCY = 4;
 const ADAPT_INTERVAL_MS = 400;
 // 预取缓冲的硬上限：不管开多少路，未消费的分片总字节数不超过这个值。
 // 128MB 时 8MB 分片可同时挂 17 块，16 路自适应不会被预算压到 9 路。
