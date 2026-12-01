@@ -638,6 +638,22 @@ async function getFileDownloadUrl(fid: string, cookie: string): Promise<string> 
   return result.url;
 }
 
+// 夸克 CDN 对「单条签名 URL 的并发连接数」有明显限制：16 路全压在一条 URL 上
+// 会被判超额，连接变涓流甚至被掐断（terminated）。vf 的策略是维持多条解析链接
+// 轮流分片（resolveTarget=2）。这里同样多解析一条，拿到不同 CDN 入口就作为备用链。
+async function getDownloadUrls(fid: string, cookie: string, want = 2): Promise<string[]> {
+  const urls: string[] = [];
+  for (let i = 0; i < want; i++) {
+    try {
+      const url = await getFileDownloadUrl(fid, cookie);
+      if (url && !urls.includes(url)) urls.push(url);
+    } catch {
+      // 多解析失败不致命，有一条就能播。
+    }
+  }
+  return urls;
+}
+
 async function findShareFileToken(
   shareId: string,
   stoken: string,
@@ -804,7 +820,6 @@ export async function resolveQuarkFileDownload(options: {
     };
   }
   let tvUrl = '';
-  let pcUrl = '';
   let driver: 'tv' | 'pc' = 'tv';
   let resolution = '';
   if (isQuarkTvEnabled()) {
@@ -821,19 +836,24 @@ export async function resolveQuarkFileDownload(options: {
     }
   }
   // PC 直链和 TV 下载直链指向同一个文件的同一段原始字节（可用 MD5 校验），
-  // 所以原画线路可以两条链一起拉分片，把单账号的带宽叠加起来。
+  // 所以原画线路可以多条链一起拉分片，把单账号的带宽叠加起来。
+  // PC 直链多解析一条：不同 CDN 入口轮流分片，避开单 URL 的并发限制。
+  let pcUrls: string[] = [];
   try {
-    pcUrl = await getFileDownloadUrl(saved.fid, cookie);
+    pcUrls = await getDownloadUrls(saved.fid, cookie, 2);
   } catch (error) {
     if (!tvUrl) throw error;
   }
+  const pcUrl = pcUrls[0] || '';
   const directUrl = pcUrl || tvUrl;
   if (!directUrl) throw new Error('夸克没有返回播放直链');
   if (!pcUrl) driver = 'tv';
   const alts =
     line === 'original'
-      ? [tvUrl, pcUrl].filter((item, index, list) => item && item !== directUrl && list.indexOf(item) === index)
-      : [];
+      ? [tvUrl, ...pcUrls.slice(1)].filter((item, index, list) => item && item !== directUrl && list.indexOf(item) === index)
+      : pcUrls.length > 1
+        ? [pcUrls[1]]
+        : [];
   // 只在原画线路上做伪头修正：转码流是另一套字节，不能套用。
   const skipBytes = line === 'original' ? await detectFakePrefix(directUrl, cookie) : 0;
   playUrlCache.set(playKey, {

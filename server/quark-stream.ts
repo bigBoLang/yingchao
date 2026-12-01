@@ -116,7 +116,16 @@ export async function openQuarkRangeStream(
     return pool[urlCursor++ % pool.length];
   };
 
-  async function fetchChunk(urlIndex: number, start: number, end: number): Promise<Response> {
+  // 每连接近期平均速度（字节/秒），由 adapt() 采样窗口更新。
+  // 用于给分片设动态死线：明显慢于平均水平的连接直接掐掉重连。
+  let recentPerConnBps = 0;
+
+  async function fetchChunk(
+    urlIndex: number,
+    start: number,
+    end: number,
+    deadlineMs?: number,
+  ): Promise<Response> {
     const response = await fetch(urls[urlIndex], {
       headers: {
         ...options.headers,
@@ -125,7 +134,11 @@ export async function openQuarkRangeStream(
         'Accept-Encoding': 'identity',
       },
       redirect: 'follow',
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(CHUNK_TIMEOUT_MS)]),
+      signal: AbortSignal.any([
+        controller.signal,
+        AbortSignal.timeout(CHUNK_TIMEOUT_MS),
+        ...(deadlineMs ? [AbortSignal.timeout(deadlineMs)] : []),
+      ]),
     });
     if (response.status !== 206) {
       await response.body?.cancel().catch(() => {});
@@ -133,6 +146,17 @@ export async function openQuarkRangeStream(
     }
     return response;
   }
+
+  // 单个分片的总耗时死线：按近期每连接均速的 3 倍耗时估算，
+  // 钳制在 [15s, 90s]。健康的慢连接（并发摊薄后单条 ~0.5MB/s、块约 30s）
+  // 不会误杀；而 CDN 偶发的坏路径连接（0.2MB/s 涓流+海量重传）会在
+  // 死线内被掐断，换一条新连接重试——这是「播放卡死」的头号元凶。
+  const chunkDeadlineMs = (expected: number): number => {
+    const floorBps = Math.max(recentPerConnBps / 3, 0.6 * 1024 * 1024);
+    // AbortSignal.timeout 只接受整数毫秒。
+    const ms = Math.round((expected / floorBps) * 1000);
+    return Math.min(Math.max(ms, 15_000), 90_000);
+  };
 
   // 预取分片要「积极」把数据拉进内存：undici 的流有背压，
   // 不消费的话连接会停滞，并发就名存实亡。所以除当前块边推边读外，
@@ -205,14 +229,30 @@ export async function openQuarkRangeStream(
       // CDN 偶发断流会让整条播放中断；单块失败时换一条链重试一次。
       const fetchWithRetry = async (): Promise<Buffer> => {
         let lastError: unknown;
-        for (let attempt = 0; attempt < urls.length; attempt++) {
+        // 即使只有一条链也重试一次：掐掉慢连接后新建连接，
+        // 往往能换到健康的 CDN 路径。
+        const attempts = Math.max(2, urls.length);
+        for (let attempt = 0; attempt < attempts; attempt++) {
           const urlIndex = attempt === 0 ? primary : (primary + attempt) % urls.length;
           try {
-            return await readBody(await fetchChunk(urlIndex, start, chunkEnd), expected);
+            const attemptStart = Date.now();
+            const body = await readBody(
+              await fetchChunk(urlIndex, start, chunkEnd, chunkDeadlineMs(expected)),
+              expected,
+            );
+            const tookMs = Date.now() - attemptStart;
+            // 慢分片采样日志：定位「队头被慢块堵住」的具体元凶。
+            if (tookMs > 8_000) {
+              console.error(
+                `[stream] 慢分片 ${start}: ${(expected / 1048576).toFixed(0)}MB 耗时 ${tookMs}ms（${((expected / 1048576) / (tookMs / 1000)).toFixed(2)}MB/s）`,
+              );
+            }
+            return body;
           } catch (error) {
             lastError = error;
             failedChunks += 1;
-            linkCooldown[urlIndex] = Date.now() + 60_000;
+            console.error(`[stream] 分片 ${start} 第 ${attempt + 1} 次尝试失败: ${(error as Error).message}`);
+            if (urls.length > 1) linkCooldown[urlIndex] = Date.now() + 60_000;
             if (controller.signal.aborted) break;
             await new Promise((resolve) => setTimeout(resolve, 200));
           }
@@ -263,6 +303,8 @@ export async function openQuarkRangeStream(
           limit = Math.min(MAX_CONCURRENCY, limit + 2);
         }
         if (limit !== previousLimit) options.onConcurrency?.(limit);
+        // 记录每连接近期均速，供分片动态死线判断「这条连接是不是坏路径」。
+        if (elapsed > 0 && limit > 0) recentPerConnBps = fetchedInWindow / elapsed / limit;
         fetchedInWindow = 0;
         sampleAt = now;
         failedChunks = 0;
