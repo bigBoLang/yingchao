@@ -1528,9 +1528,8 @@ ${uniqueid}
           skipBytes: skip,
           signal: abortParallel.signal,
           ...(chunkMb ? { chunkSize: chunkMb * 1024 * 1024 } : {}),
-          // 8MB 大分片直接从 16 路起播（预取预算 128MB 后不再被压到 9 路），
-          // 之后按吞吐自适应最高爬到 24 路。
-          ...(chunkMb >= 8 ? { concurrency: 16 } : {}),
+          // 8MB 分片也走默认自适应：从 6 路起步，4~16 之间按吞吐动态调整。
+          // （预取预算 128MB 后，16 路不会再被预算压到 9 路。）
           // 统计从 CDN 实际拉取的字节，前端换算成实时网速。
           onBytes: (bytes) => addPlayBytes(statKey, bytes),
           // 并发数交给 openQuarkRangeStream 自适应（4~8 路），
