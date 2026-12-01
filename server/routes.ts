@@ -1528,9 +1528,9 @@ ${uniqueid}
           skipBytes: skip,
           signal: abortParallel.signal,
           ...(chunkMb ? { chunkSize: chunkMb * 1024 * 1024 } : {}),
-          // 8MB 大分片直接从 8 路起播：实测 4 路约 30Mbps、8 路约 38Mbps、
-          // 12 路约 49Mbps，所以没必要从 4 慢慢爬；之后再按吞吐自适应到 16。
-          ...(chunkMb >= 8 ? { concurrency: 12 } : {}),
+          // 8MB 大分片直接从 16 路起播（预取预算 128MB 后不再被压到 9 路），
+          // 之后按吞吐自适应最高爬到 24 路。
+          ...(chunkMb >= 8 ? { concurrency: 16 } : {}),
           // 统计从 CDN 实际拉取的字节，前端换算成实时网速。
           onBytes: (bytes) => addPlayBytes(statKey, bytes),
           // 并发数交给 openQuarkRangeStream 自适应（4~8 路），

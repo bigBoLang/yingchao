@@ -12,12 +12,13 @@ const DEFAULT_CONCURRENCY = 4;
 // 实测 8 路约 17Mbps、16 路约 21Mbps、24 路约 26Mbps，再往上开始出现连接超时。
 // 所以区间放宽到 4~16，按实际吞吐动态调整，失败时继续降档保稳。
 const MIN_CONCURRENCY = 4;
-const MAX_CONCURRENCY = 16;
+const MAX_CONCURRENCY = 24;
 const INITIAL_CONCURRENCY = 6;
 const ADAPT_INTERVAL_MS = 1500;
 // 预取缓冲的硬上限：不管开多少路，未消费的分片总字节数不超过这个值。
-// 8MB 分片时约等于 8 块在飞，实测仍能跑满双链（~100Mbps），但内存从 100MB+ 降到 ~70MB。
-const PREFETCH_BUDGET_BYTES = 64 * 1024 * 1024;
+// 128MB 时 8MB 分片可同时挂 17 块，24 路并发不再被预算卡住；
+// 内存占用约 130MB，可接受。
+const PREFETCH_BUDGET_BYTES = 128 * 1024 * 1024;
 const CHUNK_TIMEOUT_MS = 120000;
 // 首块只用 512KB：原来要等整块 8MB 下完才回数据，起播会卡好几秒。
 const FIRST_CHUNK_SIZE = 512 * 1024;
