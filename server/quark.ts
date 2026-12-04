@@ -179,35 +179,44 @@ async function fetchShareDetail(
   stoken: string,
   pdirFid: string,
   cookie: string,
+  maxItems = 100,
 ): Promise<QuarkListItem[]> {
-  const params = new URLSearchParams({
-    pr: 'ucpro',
-    fr: 'pc',
-    uc_param_str: '',
-    pwd_id: shareId,
-    stoken,
-    pdir_fid: pdirFid,
-    force: '0',
-    _page: '1',
-    _size: '100',
-    _fetch_banner: '0',
-    _fetch_share: '0',
-    _fetch_total: '1',
-    _sort: 'file_type:asc,file_name:asc',
-  });
-  const response = await fetch(`${QUARK_API}/share/sharepage/detail?${params.toString()}`, {
-    headers: quarkHeaders(cookie),
-    signal: AbortSignal.timeout(15000),
-  });
-  const body = (await response.json()) as {
-    code?: number;
-    message?: string;
-    data?: { list?: QuarkListItem[] };
-  };
-  if (Number(body.code) !== 0) {
-    throw new Error(quarkErrorMessage(Number(body.code), body.message));
+  const pageSize = 100;
+  const items: QuarkListItem[] = [];
+  // 整部导入时一季可能有 200+ 集，必须翻页；普通解析默认仍只取一页。
+  for (let page = 1; items.length < maxItems; page++) {
+    const params = new URLSearchParams({
+      pr: 'ucpro',
+      fr: 'pc',
+      uc_param_str: '',
+      pwd_id: shareId,
+      stoken,
+      pdir_fid: pdirFid,
+      force: '0',
+      _page: String(page),
+      _size: String(pageSize),
+      _fetch_banner: '0',
+      _fetch_share: '0',
+      _fetch_total: '1',
+      _sort: 'file_type:asc,file_name:asc',
+    });
+    const response = await fetch(`${QUARK_API}/share/sharepage/detail?${params.toString()}`, {
+      headers: quarkHeaders(cookie),
+      signal: AbortSignal.timeout(15000),
+    });
+    const body = (await response.json()) as {
+      code?: number;
+      message?: string;
+      data?: { list?: QuarkListItem[] };
+    };
+    if (Number(body.code) !== 0) {
+      throw new Error(quarkErrorMessage(Number(body.code), body.message));
+    }
+    const list = body.data?.list || [];
+    items.push(...list);
+    if (list.length < pageSize) break;
   }
-  return body.data?.list || [];
+  return items.slice(0, maxItems);
 }
 
 // 转存目录名可用环境变量覆盖：同一账号跑多个影巢实例时，各用各的目录，
@@ -640,18 +649,45 @@ async function getFileDownloadUrl(fid: string, cookie: string): Promise<string> 
 
 // 夸克 CDN 对「单条签名 URL 的并发连接数」有明显限制：16 路全压在一条 URL 上
 // 会被判超额，连接变涓流甚至被掐断（terminated）。vf 的策略是维持多条解析链接
-// 轮流分片（resolveTarget=2）。这里同样多解析一条，拿到不同 CDN 入口就作为备用链。
+// 轮流分片（resolveTarget=2）。这里同样多解析几条，拿到不同 CDN 入口就作为备用链。
+// 解析彼此独立，并行发起（启动时少等一轮串行往返）。
 async function getDownloadUrls(fid: string, cookie: string, want = 2): Promise<string[]> {
+  const results = await Promise.all(
+    Array.from({ length: want }, () => getFileDownloadUrl(fid, cookie).catch(() => '')),
+  );
   const urls: string[] = [];
-  for (let i = 0; i < want; i++) {
-    try {
-      const url = await getFileDownloadUrl(fid, cookie);
-      if (url && !urls.includes(url)) urls.push(url);
-    } catch {
-      // 多解析失败不致命，有一条就能播。
-    }
+  for (const url of results) {
+    if (url && !urls.includes(url)) urls.push(url);
   }
   return urls;
+}
+
+// —— 临时调试接口（排查按 fid+IP 的并发风控用，验证完可删）——
+export async function debugListCacheFolder(): Promise<{
+  folderFid: string;
+  items: Array<{ fid: string; name: string; size: number; created: number }>;
+}> {
+  const cookie = getQuarkCookie();
+  const folderFid = await ensureSaveFolder(cookie);
+  const items = await listDriveFolder(folderFid, cookie);
+  return {
+    folderFid,
+    items: items.map((item) => ({
+      fid: String(item.fid || ''),
+      name: String(item.file_name || ''),
+      size: Number(item.size || 0),
+      created: Number(item.created_at || 0),
+    })),
+  };
+}
+
+export async function debugDeleteFile(fid: string): Promise<boolean> {
+  return deleteDriveFile(fid, getQuarkCookie());
+}
+
+export async function debugDownloadUrl(fid: string): Promise<string> {
+  const urls = await getDownloadUrls(fid, getQuarkCookie(), 1);
+  return urls[0] || '';
 }
 
 async function findShareFileToken(
@@ -819,40 +855,48 @@ export async function resolveQuarkFileDownload(options: {
       ...(cachedPlay.resolution ? { resolution: cachedPlay.resolution } : {}),
     };
   }
-  let tvUrl = '';
-  let driver: 'tv' | 'pc' = 'tv';
-  let resolution = '';
-  if (isQuarkTvEnabled()) {
-    try {
-      const tv = await resolveQuarkTvPlayUrl(
+  // TV 转码/下载链和 PC 直链相互独立，并行解析：冷启动时少等一轮往返，
+  // 切换线路也更快。任一路失败不影响另一路。
+  // TV 链只是原画的备用入口，最多等 8 秒，别让异常的 TV 接口拖慢起播。
+  const tvPromise = isQuarkTvEnabled()
+    ? resolveQuarkTvPlayUrl(
         saved.fid,
         line === 'original' ? 'download' : 'streaming',
         options.tvResolution,
-      );
-      tvUrl = tv.url;
-      resolution = tv.resolution || '';
-    } catch {
-      tvUrl = '';
-    }
-  }
+      ).catch(() => null)
+    : Promise.resolve(null);
+  const [tv, pcUrls] = await Promise.all([
+    Promise.race([
+      tvPromise,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000)),
+    ]),
+    getDownloadUrls(saved.fid, cookie, 4),
+  ]);
+  const tvUrl = tv?.url || '';
+  const resolution = tv?.resolution || '';
   // PC 直链和 TV 下载直链指向同一个文件的同一段原始字节（可用 MD5 校验），
   // 所以原画线路可以多条链一起拉分片，把单账号的带宽叠加起来。
   // PC 直链多解析几条：不同 CDN 入口轮流分片，避开单 URL 的并发限制。
-  // 16 路并发分摊到 4 条入口，每条只扛 4 路。
-  let pcUrls: string[] = [];
-  try {
-    pcUrls = await getDownloadUrls(saved.fid, cookie, 4);
-  } catch (error) {
-    if (!tvUrl) throw error;
-  }
   const pcUrl = pcUrls[0] || '';
   const directUrl = pcUrl || tvUrl;
   if (!directUrl) throw new Error('夸克没有返回播放直链');
-  if (!pcUrl) driver = 'tv';
-  const alts =
-    line === 'original'
-      ? [tvUrl, ...pcUrls.slice(1)].filter((item, index, list) => item && item !== directUrl && list.indexOf(item) === index)
-      : pcUrls.slice(1);
+  const driver: 'tv' | 'pc' = pcUrl ? 'pc' : 'tv';
+  // 按 CDN 入口去重：夸克常把多条 PC 直链给到同一台 CDN，全塞进 alts 会把
+  // 独立的快线（如 TV 线）稀释掉，分片大多落到慢机。每个 host 只保留一条。
+  const rawAlts = line === 'original' ? [tvUrl, ...pcUrls.slice(1)] : pcUrls.slice(1);
+  const seenHosts = new Set<string>([new URL(directUrl).host]);
+  const alts = rawAlts.filter((item) => {
+    if (!item || item === directUrl) return false;
+    let host = '';
+    try {
+      host = new URL(item).host;
+    } catch {
+      return false;
+    }
+    if (seenHosts.has(host)) return false;
+    seenHosts.add(host);
+    return true;
+  });
   // 只在原画线路上做伪头修正：转码流是另一套字节，不能套用。
   const skipBytes = line === 'original' ? await detectFakePrefix(directUrl, cookie) : 0;
   playUrlCache.set(playKey, {
@@ -891,7 +935,10 @@ export async function resolveQuarkFileDownload(options: {
 export async function resolveQuarkShare(
   url: string,
   password = '',
+  options: { maxVideos?: number; maxDirs?: number } = {},
 ): Promise<QuarkResolveResult> {
+  const maxVideos = Math.max(1, Math.min(options.maxVideos ?? 40, 2000));
+  const maxDirs = Math.max(1, Math.min(options.maxDirs ?? 40, 500));
   const ref = parseQuarkShare(url, password);
   if (!ref) throw new Error('不是有效的夸克分享链接');
   const cookie = getQuarkCookie();
@@ -910,10 +957,16 @@ export async function resolveQuarkShare(
     { fid: '0', path: '', depth: 0 },
   ];
   let visited = 0;
-  while (queue.length && visited < 40) {
+  while (queue.length && visited < maxDirs) {
     const current = queue.shift()!;
     visited++;
-    const list = await fetchShareDetail(ref.shareId, token.stoken, current.fid, cookie);
+    const list = await fetchShareDetail(
+      ref.shareId,
+      token.stoken,
+      current.fid,
+      cookie,
+      Math.max(100, maxVideos),
+    );
     for (const item of list) {
       const name = item.file_name || '未命名';
       const path = current.path ? `${current.path}/${name}` : name;
@@ -939,7 +992,7 @@ export async function resolveQuarkShare(
     }
   }
 
-  const videos = files.filter((file) => VIDEO_EXT.test(file.name)).slice(0, 40);
+  const videos = files.filter((file) => VIDEO_EXT.test(file.name)).slice(0, maxVideos);
   if (!videos.length) {
     return {
       shareId: ref.shareId,

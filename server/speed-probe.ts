@@ -5,9 +5,9 @@ import { saveSpeedSample } from './db.js';
 // 定时速度探针：从已缓存的播放直链里挑一条，用和默认播放线路完全相同的
 // 「8MB 分片 + 多路并发」方式拉几秒，把实测速度写库。
 // 这样就能按天/时段对比，判断掉速是账号限流、CDN 节点还是运营商。
-// 并发取 4~8 自适应区间的中位值，和播放时的平均并发对齐。
-const CHUNK_SIZE = 8 * 1024 * 1024;
-const CONCURRENCY = 6;
+// 并发取播放时的目标值（每链 4 路，双链 8 路），与真实播放对齐。
+const CHUNK_SIZE = 4 * 1024 * 1024;
+const CONCURRENCY = 8;
 const PROBE_SECONDS = 6;
 
 export interface ProbeTarget {

@@ -4,9 +4,11 @@ import {
   getRuntimeSettings,
   getStats,
   getTopHotSubjects,
+  listCachedResourceSubjects,
   listChannels,
   listHistorySubjects,
   listJobs,
+  listUnsearchedCollectionSubjects,
   now,
   startJob,
 } from './db.js';
@@ -16,7 +18,14 @@ import { startPansou } from './services.js';
 import { validateStaleResources } from './validator.js';
 import { probePlaySpeed, type ProbeResult } from './speed-probe.js';
 
-type JobName = 'collections' | 'hot-resources' | 'history-resources' | 'validate' | 'speed-probe';
+type JobName =
+  | 'collections'
+  | 'hot-resources'
+  | 'coverage'
+  | 'cache-refresh'
+  | 'history-resources'
+  | 'validate'
+  | 'speed-probe';
 const running = new Set<JobName>();
 
 function lastFinished(name: JobName): number {
@@ -42,7 +51,11 @@ async function withJob<T>(
         ? '榜单缓存已刷新'
         : name === 'hot-resources'
           ? `已刷新 ${JSON.stringify(result)}`
-          : `巡检完成：${JSON.stringify(result)}`;
+          : name === 'coverage'
+            ? `榜单覆盖完成：${JSON.stringify(result)}`
+            : name === 'cache-refresh'
+              ? `缓存资源刷新完成：${JSON.stringify(result)}`
+              : `巡检完成：${JSON.stringify(result)}`;
     finishJob(jobId, 'ok', message);
     return { result };
   } catch (error) {
@@ -97,6 +110,111 @@ export async function runHotResourcesJob(): Promise<{
         resources += result.resources.length;
       } catch (error) {
         console.error(`[job] 刷新《${subject.title}》资源失败：`, error);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 800));
+    }
+    return { subjects: subjects.length, refreshed, resources };
+  });
+  return {
+    skipped: outcome.skipped,
+    error: outcome.error,
+    refreshed,
+    resources,
+  };
+}
+
+/**
+ * 榜单覆盖：榜单里很多条目从没人搜过，列表上就没有资源标签。
+ * 每轮挑一批「没有资源且 24 小时内没搜过」的条目补检索，慢慢把榜单铺满。
+ */
+export async function runCoverageJob(): Promise<{
+  skipped?: boolean;
+  error?: string;
+  refreshed?: number;
+  resources?: number;
+}> {
+  const channels = listChannels(true);
+  const hasHealthyChannel = channels.some(
+    (channel) => channel.lastOkAt && now() - channel.lastOkAt < 7 * 86400,
+  );
+  if (!hasHealthyChannel) {
+    return {
+      skipped: true,
+      error: '还没有成功使用过的渠道，先完成一次手动检索后再启用榜单覆盖',
+    };
+  }
+  const subjects = listUnsearchedCollectionSubjects(
+    Math.max(1, config.coverageRefreshLimit),
+    Math.max(24, config.coverageRefreshHours * 4),
+  );
+  if (!subjects.length) return { skipped: true };
+
+  let refreshed = 0;
+  let resources = 0;
+  const outcome = await withJob('coverage', async () => {
+    for (const subject of subjects) {
+      try {
+        const result = await searchSubjectResources(subject, {
+          force: true,
+          cloudType: 'quark',
+        });
+        refreshed++;
+        resources += result.resources.length;
+      } catch (error) {
+        console.error(`[job] 榜单覆盖《${subject.title}》资源失败：`, error);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 800));
+    }
+    return { subjects: subjects.length, refreshed, resources };
+  });
+  return {
+    skipped: outcome.skipped,
+    error: outcome.error,
+    refreshed,
+    resources,
+  };
+}
+
+/**
+ * 缓存资源刷新：已有资源的作品按「最久没重新检索」排队，每轮挑一批重搜。
+ * 这样老片能补到新出的 4K / REMUX 版本，失效或只有枪版的条目也有机会换源。
+ */
+export async function runCacheRefreshJob(): Promise<{
+  skipped?: boolean;
+  error?: string;
+  refreshed?: number;
+  resources?: number;
+}> {
+  const channels = listChannels(true);
+  const hasHealthyChannel = channels.some(
+    (channel) => channel.lastOkAt && now() - channel.lastOkAt < 7 * 86400,
+  );
+  if (!hasHealthyChannel) {
+    return {
+      skipped: true,
+      error: '还没有成功使用过的渠道，先完成一次手动检索后再启用缓存资源刷新',
+    };
+  }
+  const runtime = getRuntimeSettings();
+  const subjects = listCachedResourceSubjects(
+    Math.max(1, runtime.cacheRefreshLimit),
+    now() - Math.max(1, runtime.cacheRefreshHours) * 3600,
+  );
+  if (!subjects.length) return { skipped: true };
+
+  let refreshed = 0;
+  let resources = 0;
+  const outcome = await withJob('cache-refresh', async () => {
+    for (const subject of subjects) {
+      try {
+        const result = await searchSubjectResources(subject, {
+          force: true,
+          cloudType: 'quark',
+        });
+        refreshed++;
+        resources += result.resources.length;
+      } catch (error) {
+        console.error(`[job] 刷新缓存资源《${subject.title}》失败：`, error);
       }
       await new Promise((resolve) => setTimeout(resolve, 800));
     }
@@ -202,8 +320,13 @@ export async function runJob(
 ): Promise<{ skipped?: boolean; error?: string; [key: string]: unknown }> {
   if (name === 'collections') return runCollectionsJob();
   if (name === 'hot-resources') return runHotResourcesJob();
+  if (name === 'coverage') return runCoverageJob();
+  if (name === 'cache-refresh') return runCacheRefreshJob();
   if (name === 'history-resources') return runHistoryResourcesJob();
-  if (name === 'speed-probe') return runSpeedProbeJob();
+  if (name === 'speed-probe') {
+    if (config.webClientMode) return { skipped: true, reason: '网页版不启用服务端测速' };
+    return runSpeedProbeJob();
+  }
   if (name === 'validate') return runValidateJob();
   throw new Error(`未知任务：${name}`);
 }
@@ -225,14 +348,20 @@ async function tick(): Promise<void> {
   if (getStats().subjects > 0 && due('hot-resources', runtime.hotRefreshHours)) {
     await runHotResourcesJob();
   }
+  if (getStats().subjects > 0 && due('coverage', config.coverageRefreshHours)) {
+    await runCoverageJob();
+  }
+  if (stats.resources > 0 && due('cache-refresh', runtime.cacheRefreshHours)) {
+    await runCacheRefreshJob();
+  }
   if (stats.subjects > 0 && due('history-resources', runtime.historyRefreshHours)) {
     await runHistoryResourcesJob();
   }
   if (stats.resources > 0 && due('validate', runtime.validateHours)) {
     await runValidateJob();
   }
-  // 速度探针不依赖数据量，只要有过播放直链缓存就会真的拉几秒测速。
-  if (due('speed-probe', runtime.speedProbeHours)) {
+  // 速度探针依赖服务端夸克 Cookie / 播放缓存；网页版没有这些，直接跳过。
+  if (!config.webClientMode && due('speed-probe', runtime.speedProbeHours)) {
     await runSpeedProbeJob();
   }
 }
@@ -252,7 +381,7 @@ export function startScheduler(): void {
   interval = setInterval(() => {
     tick().catch((error) => console.error('[scheduler] tick failed:', error));
   }, 5 * 60 * 1000);
-  console.log('[scheduler] 已启动：榜单/热门资源/链接巡检/播放记录缓存/速度探针');
+  console.log('[scheduler] 已启动：榜单/热门资源/榜单覆盖/缓存资源刷新/链接巡检/播放记录缓存/速度探针');
 }
 
 export function stopScheduler(): void {

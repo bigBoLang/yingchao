@@ -101,6 +101,14 @@ after(async () => {
 // 主渠道：正常返回 5 条（正片 2 条、特别版 1 条、续集 1 条、无关 1 条），可按关键词返回空。
 const primary = await startPansou((kw) => {
   if (kw === '空结果' || kw === '备用源命中') return pansouBody([]);
+  if (kw === '饥饿游戏') {
+    return pansouBody([
+      { url: 'https://example.com/s/hg-right', note: '饥饿游戏：收获日出 2024 4K' },
+      { url: 'https://example.com/s/hg-2012', note: '饥饿游戏（2012）1080p' },
+      { url: 'https://example.com/s/hg-prequel', note: '饥饿游戏：鸣鸟与蛇之歌 2024 4K' },
+      { url: 'https://example.com/s/hg-series', note: '饥饿游戏系列五部合集' },
+    ]);
+  }
   return pansouBody([
     { url: 'https://example.com/s/main-1', note: '流浪地球 (2019) 4K', password: '1234' },
     { url: 'https://example.com/s/main-2', note: '流浪地球 高码率 蓝光' },
@@ -230,4 +238,32 @@ test('渠道失败也会被记录，不抛整单错误', async () => {
 
   const state = getSubjectSearchState(movie.id);
   assert.equal(state.channels.find((item) => item.channelId === 'test-broken')?.ok, false);
+});
+
+test('结果偏少时用主标题补充，但过滤同系列噪声', async () => {
+  const movie = subject('test-5', '饥饿游戏：收获日出');
+  upsertSubject(movie);
+  const response = await searchSubjectResources(movie, { force: true, cloudType: 'all' });
+  assert.equal(response.expanding, true, '结果太少时应触发别名补充');
+
+  // 补充在后台异步执行，轮询等它写库。
+  let resources = listResourcesForSubject(movie.id, 'all');
+  for (let i = 0; i < 60; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    resources = listResourcesForSubject(movie.id, 'all');
+    if (resources.some((item) => item.title.includes('收获日出'))) break;
+  }
+  const titles = resources.map((item) => item.title);
+  assert.ok(titles.some((title) => title.includes('收获日出')), '应补充到正片');
+  assert.equal(
+    titles.some((title) => title.includes('鸣鸟与蛇之歌')),
+    false,
+    '不该混入同系列其它影片',
+  );
+  assert.equal(
+    titles.some((title) => title.includes('系列五部合集')),
+    false,
+    '不该混入整个系列合集',
+  );
+  assert.equal(titles.some((title) => title.includes('2012')), false, '不该混入年份不符的前作');
 });

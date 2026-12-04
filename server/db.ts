@@ -732,6 +732,56 @@ export function getTopHotSubjects(limit: number): Subject[] {
   return rows.map(rowToSubject);
 }
 
+/**
+ * 榜单里还没有任何资源、且最近没检索过的条目，用于后台「榜单覆盖」任务。
+ * 优先正在热映 / 一周口碑 / 热门剧集，再补 Top250。
+ */
+export function listUnsearchedCollectionSubjects(limit: number, retryAfterHours = 168): Subject[] {
+  const rows = db
+    .prepare(
+      `SELECT s.* FROM collections c
+       JOIN subjects s ON s.id = c.subject_id
+       WHERE NOT EXISTS (SELECT 1 FROM resources r WHERE r.subject_id = s.id)
+         AND (
+           SELECT COALESCE(MAX(ss.searched_at), 0)
+           FROM subject_searches ss WHERE ss.subject_id = s.id
+         ) < ?
+       GROUP BY s.id
+       ORDER BY MIN(CASE c.key
+         WHEN 'movie_showing' THEN 0
+         WHEN 'movie_weekly_best' THEN 1
+         WHEN 'tv_hot' THEN 2
+         WHEN 'movie_top250' THEN 3
+         ELSE 4 END), MIN(c.rank)
+       LIMIT ?`,
+    )
+    .all(now() - Math.max(1, retryAfterHours) * 3600, limit) as Record<string, unknown>[];
+  return rows.map(rowToSubject);
+}
+
+/**
+ * 已经有资源的作品，按「最久没重新检索」排序，用于后台定期刷新缓存。
+ * 只挑还有非失效资源的条目，避免把纯空结果反复重搜。
+ */
+export function listCachedResourceSubjects(limit: number, searchedBefore: number): Subject[] {
+  const rows = db
+    .prepare(
+      `SELECT s.*, COALESCE(MAX(ss.searched_at), 0) AS last_search
+       FROM subjects s
+       LEFT JOIN subject_searches ss ON ss.subject_id = s.id
+       WHERE EXISTS (
+         SELECT 1 FROM resources r
+         WHERE r.subject_id = s.id AND r.status <> 'invalid'
+       )
+       GROUP BY s.id
+       HAVING COALESCE(MAX(ss.searched_at), 0) < ?
+       ORDER BY COALESCE(MAX(ss.searched_at), 0) ASC, s.updated_at DESC
+       LIMIT ?`,
+    )
+    .all(searchedBefore, Math.max(1, limit)) as Record<string, unknown>[];
+  return rows.map(rowToSubject);
+}
+
 function rowToPlayHistory(row: Record<string, unknown>): PlayHistoryItem {
   return {
     id: Number(row.id),
@@ -1353,6 +1403,8 @@ export function seedDefaults(): void {
       validateHours: config.validateHours,
       hotRefreshHours: config.hotRefreshHours,
       hotRefreshLimit: config.hotRefreshLimit,
+      cacheRefreshHours: config.cacheRefreshHours,
+      cacheRefreshLimit: config.cacheRefreshLimit,
       historyRefreshHours: config.historyRefreshHours,
       speedProbeHours: config.speedProbeHours,
       schedulerEnabled: config.schedulerEnabled,
@@ -1372,6 +1424,8 @@ export function getRuntimeSettings(): {
   validateHours: number;
   hotRefreshHours: number;
   hotRefreshLimit: number;
+  cacheRefreshHours: number;
+  cacheRefreshLimit: number;
   historyRefreshHours: number;
   speedProbeHours: number;
   schedulerEnabled: boolean;
@@ -1381,6 +1435,8 @@ export function getRuntimeSettings(): {
     validateHours: config.validateHours,
     hotRefreshHours: config.hotRefreshHours,
     hotRefreshLimit: config.hotRefreshLimit,
+    cacheRefreshHours: config.cacheRefreshHours,
+    cacheRefreshLimit: config.cacheRefreshLimit,
     historyRefreshHours: config.historyRefreshHours,
     speedProbeHours: config.speedProbeHours,
     schedulerEnabled: config.schedulerEnabled,
@@ -1390,6 +1446,8 @@ export function getRuntimeSettings(): {
     validateHours: number;
     hotRefreshHours: number;
     hotRefreshLimit: number;
+    cacheRefreshHours: number;
+    cacheRefreshLimit: number;
     historyRefreshHours: number;
     speedProbeHours: number;
     schedulerEnabled: boolean;
