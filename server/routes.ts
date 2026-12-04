@@ -16,11 +16,13 @@ import {
   deletePlayHistory,
   getChannel,
   getResource,
+  getResourceChannelStats,
   getResourceStatsForSubjects,
   getRuntimeSettings,
   getSetting,
   getStats,
   getSubject,
+  getSubjectSearchState,
   getUserById,
   listChannels,
   listCollections,
@@ -55,6 +57,9 @@ import {
 } from './services/search.js';
 import { validateResource } from './validator.js';
 import {
+  debugDeleteFile,
+  debugDownloadUrl,
+  debugListCacheFolder,
   ensureQuarkSpace,
   formatBytes,
   getQuarkCookie,
@@ -88,6 +93,27 @@ import { CLOUD_CAPABILITIES, PLAYABLE_WITHOUT_LOGIN } from './playable.js';
 import { runJob } from './scheduler.js';
 import { registerTvboxRoutes } from './tvbox.js';
 import { registerCatvodRoutes } from './catvod.js';
+import { resolveQuarkShareMeta } from './share-meta.js';
+import { exchangeTvToken } from './quark-tv-relay.js';
+
+// 网盘分享里算作「视频」的扩展名；导入媒体库、挑最佳资源都用这一份。
+const VIDEO_RE = /\.(mp4|mkv|avi|mov|m4v|ts|m2ts|webm|flv|wmv|rmvb|rm|iso)$/i;
+
+// 枪版/影院盗录标记。标题经常吹成 4K REMUX，实际文件是 TC1080P，
+// 所以挑「最佳资源」时必须同时看文件名；有高清版时优先选高清版。
+const CAM_RE =
+  /(?:枪版|抢鲜|抢先版|盗摄|盗录|影版|影院版|TS版|TC版|CAMRip|HD-?CAM|HD-?TS|TELESYNC|TELECINE|(?:^|[^A-Za-z])(?:CAM|TS|TC)(?:[^A-Za-z]|$))/i;
+
+function isCamName(name: string): boolean {
+  return CAM_RE.test(name || '');
+}
+
+/** 同一部片/同一集有多个文件时，优先非枪版，再比体积。 */
+function pickBestVideo<T extends { name: string; size?: number }>(videos: T[]): T {
+  const clean = videos.filter((video) => !isCamName(video.name));
+  const pool = clean.length ? clean : videos;
+  return pool.reduce((max, video) => ((video.size || 0) > (max.size || 0) ? video : max), pool[0]);
+}
 
 // 可被选为「默认播放器」的取值；browser 表示留在页面内播放。
 const DEFAULT_PLAYERS = [
@@ -142,6 +168,10 @@ const playTraffic = new Map<
     lastAt: number;
     updatedAt: number;
     concurrency: number;
+    /** 本次播放实际使用的 CDN 入口数（PC+TV 去重后的条数）。 */
+    links: number;
+    /** 每个分片的字节数（用于前端展示分片大小）。 */
+    chunkMb: number;
     firstAt: number;
     peak: number;
     windowAt: number;
@@ -163,6 +193,8 @@ function playTrafficEntry(token: string) {
       lastAt: now,
       updatedAt: now,
       concurrency: 0,
+      links: 0,
+      chunkMb: 0,
       firstAt: now,
       peak: 0,
       windowAt: now,
@@ -326,7 +358,8 @@ function shiftContentRange(value: string, skip: number): string {
   return `bytes ${Number(match[1]) - skip}-${Number(match[2]) - skip}/${Number(match[3]) - skip}`;
 }
 
-const SHARE_DEAD = /分享(不存在|已失效|已过期|被取消|目录为空)|文件不存在或已被删除|链接访问受限|需要提取码|提取码错误|没有识别到视频文件|没有视频文件/;
+const SHARE_DEAD =
+  /分享(不存在|已失效|已过期|被取消|目录为空)|分享者用户封禁|链接(访问|查看)受限|文件不存在或已被删除|需要提取码|提取码错误|没有识别到视频文件|没有视频文件/;
 function markShareDead(resourceId: string, message: string): void {
   if (!SHARE_DEAD.test(message)) return;
   try {
@@ -337,6 +370,24 @@ function markShareDead(resourceId: string, message: string): void {
 }
 
 export async function registerRoutes(app: FastifyInstance): Promise<void> {
+  // 网页版：服务端只保留检索 + 分享元数据 + 无状态 TV token 转发。
+  // 账号相关接口统一返回 410，避免有人误以为服务端还在替所有人转存/代理。
+  if (config.webClientMode) {
+    app.addHook('onRequest', async (request, reply) => {
+      const url = (request.raw.url || '').split('?')[0];
+      if (url === '/api/quark/tv/token') return;
+      const blocked =
+        /^\/api\/(quark|quark-tv|strm)\//.test(url) ||
+        /^\/api\/resources\/[^/]+\/(play|resolve)$/.test(url) ||
+        /^\/api\/play(\/|$)/.test(url);
+      if (blocked) {
+        reply
+          .code(410)
+          .send({ error: '网页版不提供该接口：请在浏览器内扫码登录并使用客户端播放。', code: 'WEB_CLIENT' });
+      }
+    });
+  }
+
   app.get('/api/health', async () => ({
     ok: true,
     name: '影巢',
@@ -396,8 +447,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // 手动触发一次空间整理（只清理《影巢播放缓存》目录里的旧文件）
-  app.post('/api/quark/space/clean', async (_request, reply) => {
-    if (!getQuarkCookie()) {
+  app.post('/api/quark/space/clean', async (_request, reply) => {    if (!getQuarkCookie()) {
       reply.code(400);
       return { error: '还没有配置夸克 Cookie' };
     }
@@ -412,6 +462,45 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     } catch (error) {
       reply.code(502);
       return { error: error instanceof Error ? error.message : '整理失败' };
+    }
+  });
+
+  // —— 临时调试接口（排查按 fid+IP 的并发风控，验证完删除）——
+  app.get('/api/quark/debug/files', async (_request, reply) => {
+    try {
+      return await debugListCacheFolder();
+    } catch (error) {
+      reply.code(502);
+      return { error: errorMessage(error) };
+    }
+  });
+
+  app.post('/api/quark/debug/delete', async (request, reply) => {
+    const body = (request.body || {}) as { fid?: string };
+    if (!body.fid) {
+      reply.code(400);
+      return { error: '缺少 fid' };
+    }
+    try {
+      const ok = await debugDeleteFile(body.fid);
+      return { ok };
+    } catch (error) {
+      reply.code(502);
+      return { error: errorMessage(error) };
+    }
+  });
+
+  app.get('/api/quark/debug/dl', async (request, reply) => {
+    const query = request.query as { fid?: string };
+    if (!query.fid) {
+      reply.code(400);
+      return { error: '缺少 fid' };
+    }
+    try {
+      return { url: await debugDownloadUrl(query.fid) };
+    } catch (error) {
+      reply.code(502);
+      return { error: errorMessage(error) };
     }
   });
 
@@ -536,6 +625,23 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       reply.code(502);
       return { error: `网盘检索失败：${errorMessage(error)}` };
     }
+  });
+
+  // 检索后轻量轮询：后台有效性检测 / 备用源 / 别名补充写入的新结果会在这里出现。
+  app.get('/api/subjects/:id/resources', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const query = request.query as { cloudType?: CloudType | 'all' };
+    const subject = getSubject(id);
+    if (!subject) {
+      reply.code(404);
+      return { error: '没有找到这个条目' };
+    }
+    const cloudType = query.cloudType || 'quark';
+    return {
+      resources: listResourcesForSubject(subject.id, cloudType, false),
+      channelStats: getResourceChannelStats(subject.id),
+      searchedAt: getSubjectSearchState(subject.id).lastSearchedAt,
+    };
   });
 
   app.get('/api/search', async (request, reply) => {
@@ -676,6 +782,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/settings', async () => {
     const cookie = getQuarkCookie();
     return {
+      webClientMode: config.webClientMode,
       quarkCookieSet: Boolean(cookie),
       quarkCookiePreview: maskCookie(cookie),
       quarkTv: {
@@ -741,6 +848,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         'validateHours',
         'hotRefreshHours',
         'hotRefreshLimit',
+        'cacheRefreshHours',
+        'cacheRefreshLimit',
         'historyRefreshHours',
         'speedProbeHours',
       ] as const) {
@@ -817,6 +926,65 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     const checked = await validateResource(resource);
     return { resource: checked };
+  });
+
+  // 网页版专用：只读分享元数据（stoken + 视频文件 + share_fid_token）。
+  // 夸克分享的客态接口不需要用户登录，浏览器拿到后自己调 saveas 转存。
+  app.post('/api/resources/:id/share', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const resource = getResource(id);
+    if (!resource) {
+      reply.code(404);
+      return { error: '资源不存在' };
+    }
+    if (!parseQuarkShare(resource.url, resource.password)) {
+      reply.code(400);
+      return { error: '该资源不是夸克分享，网页版暂不支持播放' };
+    }
+    try {
+      const meta = await resolveQuarkShareMeta(resource.url, resource.password);
+      return {
+        shareId: meta.shareId,
+        password: meta.password,
+        stoken: meta.stoken,
+        title: meta.title,
+        totalFiles: meta.totalFiles,
+        files: meta.files.map((file) => ({
+          fid: file.fid,
+          name: file.name,
+          size: file.size,
+          isDir: file.isDir,
+          path: file.path,
+          shareFidToken: file.shareFidToken,
+          sizeLabel: formatBytes(file.size),
+        })),
+      };
+    } catch (error) {
+      reply.code(400);
+      return { error: errorMessage(error) };
+    }
+  });
+
+  // 无状态转发：extscreen 的 TV token 接口不支持 CORS，浏览器只能请服务端代换一次。
+  // 服务端不保存 code/token，换完即返回。
+  app.post('/api/quark/tv/token', async (request, reply) => {
+    const body = (request.body || {}) as {
+      code?: string;
+      refreshToken?: string;
+      deviceId?: string;
+    };
+    try {
+      const result = await exchangeTvToken({
+        code: typeof body.code === 'string' ? body.code : undefined,
+        refreshToken: typeof body.refreshToken === 'string' ? body.refreshToken : undefined,
+        deviceId: typeof body.deviceId === 'string' ? body.deviceId : undefined,
+      });
+      reply.header('Cache-Control', 'no-store');
+      return result;
+    } catch (error) {
+      reply.code(400);
+      return { error: errorMessage(error) };
+    }
   });
 
   app.post('/api/resources/:id/resolve', async (request, reply) => {
@@ -907,7 +1075,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       name?: string;
       size?: number;
       line?: 'transcode' | 'original';
-      /** 分片线路：8 表示 8MB 大分片（4~8 路自适应），其余/缺省用 2MB。 */
+      /** 分片线路：4 表示 4MB 分片（固定每链 4 路），其余/缺省用 2MB。 */
       chunkMb?: number;
     };
     if (!body.fid) {
@@ -1033,7 +1201,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
             name: parsed.n,
             size: Number(parsed.s || 0),
             line: 'original',
-            chunkMb: 16,
+            chunkMb: 4,
           });
           proxyUrl = result.proxyUrl;
           streamResolveCache.set(key, { proxyUrl, at: Date.now() });
@@ -1248,7 +1416,6 @@ ${uniqueid}
     // 第一遍：逐个解析，找出「视频文件最多」的那个分享（通常是整季合集）
     let best: { resource: typeof resources[0]; files: Array<{ fid: string; name: string; size: number; isDir: boolean; path: string }> } | null = null;
     let bestCount = 0;
-    const VIDEO_RE = /\.(mp4|mkv|avi|mov|m4v|ts|m2ts|webm|flv|wmv|rmvb|rm|iso)$/i;
     for (const resource of resources) {
       try {
         if (!parseQuarkShare(resource.url, resource.password)) continue;
@@ -1294,6 +1461,160 @@ ${uniqueid}
     return { ok: true, count: results.length, embyRefreshed: refreshed, paths: results.map((r) => r.path) };
   });
 
+  // 把「这一条搜索结果」整部导入媒体库：分享里所有视频都写 .strm。
+  // 剧集按 SxxExx 分季分集（同一集多个版本只保留体积最大的），电影取最大正片。
+  app.post('/api/strm/export-resource', async (request, reply) => {
+    const body = (request.body || {}) as {
+      resourceId?: string;
+      subjectId?: string;
+      title?: string;
+      year?: string;
+      mediaType?: string;
+    };
+    if (!body.resourceId) {
+      reply.code(400);
+      return { error: '缺少资源 ID' };
+    }
+    const resource = getResource(body.resourceId);
+    if (!resource) {
+      reply.code(404);
+      return { error: '资源不存在' };
+    }
+    const subject = getSubject(body.subjectId || resource.subjectId || '');
+    const title = (body.title || subject?.title || resource.title || '未命名')
+      .replace(/[/:\\?*"<>|]/g, ' ')
+      .trim();
+    const mediaType = body.mediaType || subject?.type || resource.mediaType || 'movie';
+    if (!parseQuarkShare(resource.url, resource.password)) {
+      reply.code(400);
+      return { error: '目前只支持夸克分享整部导入' };
+    }
+
+    let files: Array<{ fid: string; name: string; size: number; isDir: boolean; path?: string }>;
+    try {
+      const resolved = await resolveQuarkShare(resource.url, resource.password, {
+        maxVideos: 1000,
+        maxDirs: 200,
+      });
+      files = resolved.files || [];
+    } catch (error) {
+      reply.code(400);
+      return { error: errorMessage(error) };
+    }
+
+    const videos = files.filter((file) => !file.isDir && VIDEO_RE.test(file.name));
+    if (!videos.length) {
+      reply.code(404);
+      return { error: '这个分享里没有视频文件' };
+    }
+
+    const base = exportBase(request);
+    const results: Array<{ title: string; path: string }> = [];
+    const safeName = (value: string) => value.replace(/[/:\\?*"<>|]/g, ' ').trim();
+    const pad = (value: number, width = 2) => String(value).padStart(width, '0');
+
+    try {
+      if (mediaType === 'tv') {
+        // 同一集可能有 4K/1080p 等多个文件，只保留体积最大的
+        const byEpisode = new Map<string, { file: typeof videos[number]; season: number; episode: number | null }>();
+        for (const file of videos) {
+          const se = parseSeasonEpisode(file.name);
+          const pathSeason = (() => {
+            const p = file.path || '';
+            const match = p.match(/Season[ ._-]*(\d{1,2})/i) || p.match(/第\s*(\d{1,2})\s*季/);
+            return match ? Number(match[1]) : null;
+          })();
+          const season = se?.season ?? pathSeason ?? 1;
+          let episode = se?.episode ?? null;
+          if (episode == null) {
+            // 兜底：文件名里只有集号（01、EP01、[01]）也能排进季
+            const stem = file.name.replace(/\.[^.]+$/, '');
+            const epMatch = stem.match(/(?:^|[^A-Za-z0-9])E[Pp]?[ ._-]*(\d{1,3})(?:[^0-9]|$)/) ||
+              stem.match(/(?:^|[\s._\-\[\]])(\d{1,3})(?:[\s._\-\]]|$)/);
+            if (epMatch) episode = Number(epMatch[1]);
+          }
+          if (episode != null && episode > 999) episode = null;
+          const key = episode != null ? `s${season}e${episode}` : `f${file.fid}`;
+          const prev = byEpisode.get(key);
+          if (
+            !prev ||
+            (isCamName(prev.file.name) && !isCamName(file.name)) ||
+            (isCamName(prev.file.name) === isCamName(file.name) &&
+              (file.size || 0) > (prev.file.size || 0))
+          ) {
+            byEpisode.set(key, { file, season, episode });
+          }
+        }
+
+        const stem = title.replace(/\s+/g, '.');
+        const ordered = [...byEpisode.values()].sort((a, b) => {
+          if (a.season !== b.season) return a.season - b.season;
+          if (a.episode != null && b.episode != null && a.episode !== b.episode) {
+            return a.episode - b.episode;
+          }
+          if (a.episode != null && b.episode == null) return -1;
+          if (a.episode == null && b.episode != null) return 1;
+          return (b.file.size || 0) - (a.file.size || 0);
+        });
+
+        for (const item of ordered) {
+          const key = signStreamKey({
+            r: resource.id,
+            f: item.file.fid,
+            n: item.file.name,
+            s: Number(item.file.size || 0),
+          });
+          const dir = path.join(config.strmDir, title, `Season ${item.season}`);
+          fs.mkdirSync(dir, { recursive: true });
+          const strmName = item.episode != null
+            ? `${stem}.S${pad(item.season)}E${pad(item.episode, item.episode > 99 ? 3 : 2)}.strm`
+            : `${safeName(item.file.name.replace(/\.[^.]+$/, ''))}.strm`;
+          const filePath = path.join(dir, strmName);
+          fs.writeFileSync(filePath, `${base}/api/stream/${key}\n`, 'utf8');
+          results.push({ title: item.file.name, path: filePath });
+        }
+
+        const showDir = path.join(config.strmDir, title);
+        if (subject) {
+          writeNfo(showDir, 'tvshow', subject);
+          if (subject.poster) await downloadPoster(subject.poster, showDir);
+        }
+      } else {
+        const video = pickBestVideo(videos);
+        const key = signStreamKey({
+          r: resource.id,
+          f: video.fid,
+          n: video.name,
+          s: Number(video.size || 0),
+        });
+        fs.mkdirSync(config.strmDir, { recursive: true });
+        const filePath = path.join(config.strmDir, `${title}.strm`);
+        fs.writeFileSync(filePath, `${base}/api/stream/${key}\n`, 'utf8');
+        if (subject) {
+          writeNfo(config.strmDir, 'movie', subject);
+          if (subject.poster) {
+            await downloadPoster(subject.poster, config.strmDir, {
+              poster: `${title}-poster.jpg`,
+              fanart: `${title}-fanart.jpg`,
+            });
+          }
+        }
+        results.push({ title: video.name, path: filePath });
+      }
+
+      const refreshed = await refreshEmbyLibrary();
+      return {
+        ok: true,
+        count: results.length,
+        embyRefreshed: refreshed,
+        paths: results.map((item) => item.path),
+      };
+    } catch (error) {
+      reply.code(500);
+      return { error: errorMessage(error) };
+    }
+  });
+
   // 电影：自动选最佳资源（真实文件最大）导入到媒体库
   app.post('/api/strm/export-best', async (request, reply) => {
     const body = (request.body || {}) as { subjectId?: string };
@@ -1313,7 +1634,7 @@ ${uniqueid}
         const resolved = await resolveQuarkShare(resource.url, resource.password);
         const videos = (resolved.files || []).filter((item) => !item.isDir && /\.(mp4|mkv|avi|mov|m4v|ts|m2ts|webm|flv|wmv|rmvb|rm|iso)$/i.test(item.name));
         if (!videos.length) continue;
-        const video = videos.reduce((max, item) => ((item.size || 0) > (max.size || 0) ? item : max), videos[0]);
+        const video = pickBestVideo(videos);
         const title = subject.title.replace(/[/:\?*"<>|]/g, ' ').trim();
         const key = signStreamKey({ r: resource.id, f: video.fid, n: video.name, s: Number(video.size || 0) });
         const base = exportBase(request);
@@ -1334,31 +1655,38 @@ ${uniqueid}
     return { error: '没有找到可播放的视频资源' };
   });
 
-  app.get('/api/config', async (request) => {
+  app.get('/api/config', async (request, reply) => {
+    // 播放前缀会随部署变化（如隧道页面改为直连 VPS），不能让浏览器沿用旧配置。
+    reply.header('Cache-Control', 'no-store');
     const playProxyMode = config.playProxyMode;
-    let playBaseUrl = request.headers.origin || request.headers.referer || '';
-    if (playBaseUrl) {
-      // 保留 origin（含协议和端口）；Referer 会带页面路径，这里只取源。
-      try {
-        playBaseUrl = new URL(playBaseUrl).origin;
-      } catch {
-        playBaseUrl = playBaseUrl.replace(/\/+$/, '');
+    // 显式配置的播放前缀优先级最高：页面可以走 Cloudflare Tunnel，
+    // 视频流却直连 VPS 暴露的端口，避免隧道带宽拖垮 4K 原画。
+    let playBaseUrl = config.playBaseUrl;
+    if (!playBaseUrl) {
+      playBaseUrl = request.headers.origin || request.headers.referer || '';
+      if (playBaseUrl) {
+        // 保留 origin（含协议和端口）；Referer 会带页面路径，这里只取源。
+        try {
+          playBaseUrl = new URL(playBaseUrl).origin;
+        } catch {
+          playBaseUrl = playBaseUrl.replace(/\/+$/, '');
+        }
+      } else {
+        // 0.0.0.0 是监听地址不是可访问地址，兜底换成 localhost
+        const host = config.host === '0.0.0.0' ? 'localhost' : config.host;
+        playBaseUrl = `http://${host}:${config.port}`;
       }
-    } else {
-      // 0.0.0.0 是监听地址不是可访问地址，兜底换成 localhost
-      const host = config.host === '0.0.0.0' ? 'localhost' : config.host;
-      playBaseUrl = `http://${host}:${config.port}`;
-    }
-
-    // 直连模式：使用配置的 publicIp
-    if (playProxyMode === 'direct' && config.publicIp) {
-      const protocol = request.headers['x-forwarded-proto'] || 'http';
-      playBaseUrl = `${protocol}://${config.publicIp}:${config.port}`;
+      // 直连模式：使用配置的 publicIp
+      if (playProxyMode === 'direct' && config.publicIp) {
+        const protocol = request.headers['x-forwarded-proto'] || 'http';
+        playBaseUrl = `${protocol}://${config.publicIp}:${config.port}`;
+      }
     }
 
     return {
       name: '影巢',
       version: config.version,
+      webClientMode: config.webClientMode,
       hasQuarkCookie: Boolean(getQuarkCookie()),
       enabledChannels: listChannels(true).length,
       player: { ...PLAYER_DEFAULTS, ...getSetting('player_prefs', {}) },
@@ -1516,8 +1844,8 @@ ${uniqueid}
       if (isQuark && request.method !== 'HEAD' && !isHlsUrl(target.url) && !isExternalPlayer) {
         const abortParallel = new AbortController();
         reply.raw.on('close', () => abortParallel.abort());
-        // 线路由 token 里的 c 决定：8MB 大分片从 4 路起步（在飞数据量大，
-        // 起步就拉满容易互相抢速），2MB 默认从 6 路起步，两者都在 4~8 路自适应。
+        // 线路由 token 里的 c 决定分片大小；并发按「每条链 4 路」固定，
+        // 两条链就是 4/4 共 8 路（实测单链 4 路已吃满，再多只是排队）。
         const chunkMb = target.chunkMb || 0;
         const parallel = await openQuarkRangeStream({
           url: target.url,
@@ -1528,17 +1856,19 @@ ${uniqueid}
           skipBytes: skip,
           signal: abortParallel.signal,
           ...(chunkMb ? { chunkSize: chunkMb * 1024 * 1024 } : {}),
-          // 8MB 分片也走默认自适应：从 6 路起步，4~16 之间按吞吐动态调整。
-          // （预取预算 128MB 后，16 路不会再被预算压到 9 路。）
+          // 并发按「链数 × 4」固定分配，两条链即 4/4 共 8 路。
           // 统计从 CDN 实际拉取的字节，前端换算成实时网速。
           onBytes: (bytes) => addPlayBytes(statKey, bytes),
-          // 并发数交给 openQuarkRangeStream 自适应（4~8 路），
+          // 并发数由 openQuarkRangeStream 固定为每链 4 路，
           // 变化时同步给前端展示。
           onConcurrency: (value) => {
             playTrafficEntry(statKey).concurrency = value;
           },
         });
         if (parallel) {
+          // 给前端统计面板展示：实际几条 CDN 入口、每片多大。
+          traffic.links = 1 + (target.alts?.length || 0);
+          traffic.chunkMb = chunkMb || 2;
           // 票据过期时 CDN 会回 412/403：换新票后退回单流重试一次。
           if (isQuark && (parallel.status === 412 || parallel.status === 403)) {
             parallel.cancel();
@@ -1558,6 +1888,7 @@ ${uniqueid}
         // 走到这里说明是单连接拉流（HLS、小范围请求或并发失败回退）。
         // 必须走直连优先的上游请求：代理软件没开时，全局 fetch 会直接连不上。
         playTrafficEntry(statKey).concurrency = 1;
+        playTrafficEntry(statKey).links = 1;
         const upstreamFetch = isQuark ? quarkFetch : mediaFetch;
         if (skip) {
           // 单流路径也要把 Range 平移到真实偏移
@@ -1659,7 +1990,7 @@ ${uniqueid}
     reply.header('Cache-Control', 'no-store');
     const { token } = request.params as { token: string };
     const entry = playTraffic.get(token);
-    if (!entry) return { bytes: 0, speed: 0, concurrency: 0 };
+    if (!entry) return { bytes: 0, speed: 0, concurrency: 0, links: 0, chunkMb: 0 };
     const now = Date.now();
     // 用两次轮询之间的字节增量计算瞬时速度，单位 bytes/s。
     const elapsed = Math.max(0.001, (now - entry.lastAt) / 1000);
@@ -1671,7 +2002,13 @@ ${uniqueid}
         if (now - value.updatedAt > 5 * 60 * 1000) playTraffic.delete(key);
       }
     }
-    return { bytes: entry.bytes, speed, concurrency: entry.concurrency };
+    return {
+      bytes: entry.bytes,
+      speed,
+      concurrency: entry.concurrency,
+      links: entry.links,
+      chunkMb: entry.chunkMb,
+    };
   });
 
   app.get('/api/collections', async () => ({
@@ -1679,8 +2016,10 @@ ${uniqueid}
     defs: COLLECTIONS,
   }));
 
-  await registerTvboxRoutes(app);
-  await registerCatvodRoutes(app);
+  if (!config.webClientMode) {
+    await registerTvboxRoutes(app);
+    await registerCatvodRoutes(app);
+  }
 }
 
 export async function registerStatic(app: FastifyInstance): Promise<void> {

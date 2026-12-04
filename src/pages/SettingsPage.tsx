@@ -10,6 +10,7 @@ import {
   HardDrive,
   History,
   Info,
+  ListChecks,
   Loader2,
   Pencil,
   Play,
@@ -42,8 +43,14 @@ import { api } from '../api';
 import { useApi } from '../hooks/useApi';
 import { useToast } from '../components/Toast';
 import { ChannelModal, type ChannelPreset } from '../components/ChannelModal';
+import { QuarkLoginModal } from '../components/QuarkLoginModal';
 import { LoadingBlock } from '../components/EmptyState';
 import { formatDate, formatSpeed, relativeTime } from '../lib/format';
+import {
+  getQuarkAccount,
+  logoutQuark,
+  subscribeQuarkAccount,
+} from '../lib/quark-client';
 
 type Tab = 'channels' | 'cache' | 'player' | 'about';
 
@@ -109,6 +116,8 @@ export function SettingsPage() {
   const [spaceError, setSpaceError] = useState('');
   const [cleaningSpace, setCleaningSpace] = useState(false);
   const [speed, setSpeed] = useState<{ items: SpeedSample[]; days: SpeedDaySummary[] } | null>(null);
+  const [quarkLoginOpen, setQuarkLoginOpen] = useState(false);
+  const [account, setAccount] = useState(getQuarkAccount);
 
   const overview = useApi<AdminOverview>(() => api('/api/admin/overview'), []);
   const settings = useApi<SettingsResponse>(() => api('/api/settings'), []);
@@ -125,6 +134,10 @@ export function SettingsPage() {
   }>(() => api('/api/config'), []);
 
   const cloudCapabilities = appConfig.data?.cloudCapabilities || FALLBACK_CAPABILITIES;
+  // 网页版：账号、转存、播放都在浏览器完成，设置页不再展示服务端 Cookie / TV 登录。
+  const webMode = settings.data?.webClientMode !== false;
+
+  useEffect(() => subscribeQuarkAccount(() => setAccount(getQuarkAccount())), []);
   const capabilityByType = new Map<string, CloudCapability>(
     cloudCapabilities.map((item) => [item.cloudType as string, item]),
   );
@@ -155,10 +168,11 @@ export function SettingsPage() {
 
   useEffect(() => {
     if (tab === 'cache') {
-      loadSpace();
+      // 网页版没有服务端夸克 Cookie，网盘空间接口不可用。
+      if (!webMode) loadSpace();
       loadSpeed();
     }
-  }, [tab]);
+  }, [tab, webMode]);
 
   const cleanSpace = async () => {
     setCleaningSpace(true);
@@ -395,10 +409,23 @@ export function SettingsPage() {
             <Activity size={14} />
             {overview.data?.stats.enabledChannels || 0} 个渠道启用
           </span>
-          <span className={`status-pill ${overview.data?.quarkCookieSet ? 'ok' : 'warn'}`}>
-            <ShieldCheck size={14} />
-            {overview.data?.quarkCookieSet ? '夸克 Cookie 已配置' : '未配置夸克 Cookie'}
-          </span>
+          {webMode ? (
+            <>
+              <span className={`status-pill ${account.pc ? 'ok' : 'warn'}`}>
+                <ShieldCheck size={14} />
+                {account.pc ? '夸克网盘已登录' : '夸克网盘未登录'}
+              </span>
+              <span className={`status-pill ${account.tv ? 'ok' : 'warn'}`}>
+                <Tv size={14} />
+                {account.tv ? '夸克 TV 已登录' : '夸克 TV 未登录'}
+              </span>
+            </>
+          ) : (
+            <span className={`status-pill ${overview.data?.quarkCookieSet ? 'ok' : 'warn'}`}>
+              <ShieldCheck size={14} />
+              {overview.data?.quarkCookieSet ? '夸克 Cookie 已配置' : '未配置夸克 Cookie'}
+            </span>
+          )}
         </div>
       </header>
 
@@ -585,6 +612,20 @@ export function SettingsPage() {
               icon={<Sparkles size={18} />}
             />
             <JobCard
+              title="榜单资源覆盖"
+              description="分批给榜单里还没有资源的作品补检索，列表上的资源标签会逐步补齐。"
+              running={runningJob === 'coverage'}
+              onRun={() => runJob('coverage')}
+              icon={<ListChecks size={18} />}
+            />
+            <JobCard
+              title="刷新缓存资源"
+              description={`把已有资源的作品按「最久没重搜」轮换更新，每轮 ${runtime?.cacheRefreshLimit || 16} 部，补新链接和新画质。`}
+              running={runningJob === 'cache-refresh'}
+              onRun={() => runJob('cache-refresh')}
+              icon={<Database size={18} />}
+            />
+            <JobCard
               title="刷新播放记录资源"
               description="为最近播放的作品重新检索并缓存资源，同时优先巡检这些链接。"
               running={runningJob === 'history-resources'}
@@ -598,18 +639,22 @@ export function SettingsPage() {
               onRun={() => runJob('validate')}
               icon={<ShieldCheck size={18} />}
             />
-            <JobCard
-              title="实测播放速度"
-              description="从缓存直链拉几秒数据实测夸克 CDN 速度并写入曲线，用于对比掉速。"
-              running={runningJob === 'speed-probe'}
-              onRun={() => {
-                runJob('speed-probe');
-                setTimeout(loadSpeed, 1500);
-              }}
-              icon={<Zap size={18} />}
-            />
+            {!webMode ? (
+              <JobCard
+                title="实测播放速度"
+                description="从缓存直链拉几秒数据实测夸克 CDN 速度并写入曲线，用于对比掉速。"
+                running={runningJob === 'speed-probe'}
+                onRun={() => {
+                  runJob('speed-probe');
+                  setTimeout(loadSpeed, 1500);
+                }}
+                icon={<Zap size={18} />}
+              />
+            ) : null}
           </div>
 
+          {!webMode ? (
+            <>
           <div className="settings-card">
             <div className="settings-card-head">
               <h3>夸克网盘空间</h3>
@@ -698,6 +743,8 @@ export function SettingsPage() {
               </p>
             )}
           </div>
+            </>
+          ) : null}
 
           {runtime ? (
             <div className="settings-card">
@@ -744,6 +791,25 @@ export function SettingsPage() {
                     max={50}
                     value={runtime.hotRefreshLimit}
                     onChange={(event) => setRuntime({ ...runtime, hotRefreshLimit: Number(event.target.value) })}
+                  />
+                </label>
+                <label>
+                  <span>缓存资源刷新间隔（小时）</span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={runtime.cacheRefreshHours ?? 6}
+                    onChange={(event) => setRuntime({ ...runtime, cacheRefreshHours: Number(event.target.value) })}
+                  />
+                </label>
+                <label>
+                  <span>每轮刷新缓存作品数</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={runtime.cacheRefreshLimit ?? 16}
+                    onChange={(event) => setRuntime({ ...runtime, cacheRefreshLimit: Number(event.target.value) })}
                   />
                 </label>
                 <label>
@@ -819,10 +885,75 @@ export function SettingsPage() {
           <div className="settings-section-head">
             <div>
               <h2>播放器</h2>
-              <p>网盘视频会解析为直链，通过本机代理转发给浏览器或外部播放器。</p>
+              <p>
+                {webMode
+                  ? '夸克视频由浏览器直连 CDN 播放，服务端只负责检索和分享元数据。'
+                  : '网盘视频会解析为直链，通过本机代理转发给浏览器或外部播放器。'}
+              </p>
             </div>
           </div>
 
+          {webMode ? (
+            <div className="settings-card">
+              <div className="settings-card-head">
+                <div>
+                  <h3>夸克账号（只存在浏览器）</h3>
+                  <p>
+                    PC 账号用于把资源转存到你自己的网盘；TV 账号用于播放夸克压缩画质。
+                    两者互不影响，可以只登录其中一个。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => setQuarkLoginOpen(true)}
+                >
+                  <QrCode size={15} />
+                  {account.pc || account.tv ? '管理账号' : '扫码登录'}
+                </button>
+              </div>
+              <div className="quark-account-summary">
+                <span className={account.pc ? 'ok' : 'warn'}>
+                  <ShieldCheck size={14} />
+                  夸克网盘：{account.pc ? '已登录' : '未登录'}
+                </span>
+                <span className={account.tv ? 'ok' : 'warn'}>
+                  <Tv size={14} />
+                  夸克 TV：{account.tv ? '已登录' : '未登录'}
+                </span>
+                {account.pc ? (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      logoutQuark('pc');
+                      toast.push('已退出夸克网盘', 'success');
+                    }}
+                  >
+                    退出网盘
+                  </button>
+                ) : null}
+                {account.tv ? (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      logoutQuark('tv');
+                      toast.push('已退出夸克 TV', 'success');
+                    }}
+                  >
+                    退出 TV
+                  </button>
+                ) : null}
+              </div>
+              <p className="form-note">
+                登录凭证只保存在本机浏览器 localStorage，不会上传服务端。换浏览器或换设备需要重新扫码。
+              </p>
+            </div>
+          ) : null}
+
+          {!webMode ? (
+            <>
           <div className="settings-card">
             <div className="settings-card-head">
               <div>
@@ -974,6 +1105,8 @@ export function SettingsPage() {
               播放时仍可在播放弹窗里随时切换线路。TV token 仅保存在本机 SQLite，约 7 天有效；过期后重新扫码即可。
             </p>
           </div>
+            </>
+          ) : null}
 
           <div className="settings-card">
             <div className="settings-card-head">
@@ -1015,6 +1148,7 @@ export function SettingsPage() {
             </p>
           </div>
 
+          {!webMode ? (
           <div className="settings-card">
             <div className="settings-card-head">
               <div>
@@ -1053,6 +1187,7 @@ export function SettingsPage() {
               移动云盘自动解析 HLS。播放流量会经过影巢所在机器，建议电视端与影巢在同一局域网，或部署在可直连的机器上。
             </p>
           </div>
+          ) : null}
 
           {player ? (
             <div className="settings-card">
@@ -1135,8 +1270,9 @@ export function SettingsPage() {
               <div className="settings-note">
                 <Info size={16} />
                 <p>
-                  播放地址形如 <code>http://127.0.0.1:8787/api/play/...</code>，带 Range 支持，可直接拖拽进度条。
-                  外部播放器需要能访问本机地址；服务关闭后链接失效。
+                  {webMode
+                    ? '网页版返回夸克 CDN 的观看地址，外部播放器需要能直接访问互联网；链接会随时间失效，重新打开播放弹窗即可刷新。'
+                    : '播放地址形如 http://127.0.0.1:8787/api/play/...，带 Range 支持，可直接拖拽进度条。外部播放器需要能访问本机地址；服务关闭后链接失效。'}
                 </p>
               </div>
             </div>
@@ -1163,7 +1299,12 @@ export function SettingsPage() {
                 <li><CheckCircle2 size={15} />PanSou / 竹云盘搜 / 自定义 HTTP 三种渠道</li>
                 <li><CheckCircle2 size={15} />夸克分享链接有效性检测</li>
                 <li><CheckCircle2 size={15} />资源本地缓存、定时刷新与失效巡检</li>
-                <li><CheckCircle2 size={15} />夸克文件解析 + 本机代理直链播放</li>
+                <li>
+                  <CheckCircle2 size={15} />
+                  {webMode
+                    ? '浏览器扫码转存 + 夸克 TV 压缩画质播放'
+                    : '夸克文件解析 + 本机代理直链播放'}
+                </li>
                 <li><CheckCircle2 size={15} />IINA / VLC / PotPlayer / MPV 外部播放器</li>
               </ul>
             </div>
@@ -1174,7 +1315,10 @@ export function SettingsPage() {
                 只做搜索结果聚合与链接可用性检测。请尊重版权，仅将资源用于个人学习与交流。
               </p>
               <p className="about-text">
-                夸克 Cookie 仅保存在本机数据库。对外部署时请加反向代理认证，并遵守所在地区法律法规。
+                {webMode
+                  ? '网页版不保存任何夸克账号凭证：扫码登录的 token 只存在你自己的浏览器 localStorage，转存与播放都直接连夸克。'
+                  : '夸克 Cookie 仅保存在本机数据库。'}
+                对外部署时请加反向代理认证，并遵守所在地区法律法规。
               </p>
               <div className="about-links">
                 <a href="https://github.com/fish2018/pansou" target="_blank" rel="noreferrer">
@@ -1200,6 +1344,12 @@ export function SettingsPage() {
           </div>
         </section>
       ) : null}
+
+      <QuarkLoginModal
+        open={quarkLoginOpen}
+        initialTab={account.pc ? 'tv' : 'pc'}
+        onClose={() => setQuarkLoginOpen(false)}
+      />
 
       {adding ? (
         <ChannelModal
@@ -1263,7 +1413,7 @@ function JobRow({ job }: { job: Job }) {
   return (
     <div className="job-row">
       <span className="job-name">
-        {job.name === 'collections' ? '刷新榜单' : job.name === 'hot-resources' ? '热门资源' : job.name === 'history-resources' ? '播放记录资源' : job.name === 'validate' ? '链接巡检' : job.name === 'speed-probe' ? '速度探针' : job.name}
+        {job.name === 'collections' ? '刷新榜单' : job.name === 'hot-resources' ? '热门资源' : job.name === 'coverage' ? '榜单覆盖' : job.name === 'cache-refresh' ? '缓存资源刷新' : job.name === 'history-resources' ? '播放记录资源' : job.name === 'validate' ? '链接巡检' : job.name === 'speed-probe' ? '速度探针' : job.name}
       </span>
       <span className={`job-status ${job.status}`}>
         {job.status === 'ok' ? <CheckCircle2 size={13} /> : job.status === 'error' ? <XCircle size={13} /> : <Loader2 size={13} className="spin" />}

@@ -32,6 +32,22 @@
 - **代理可选**：代理开着优先走代理、关掉自动直连，播放流量始终直连优先
 - **Cloudflare Tunnel**：零公网 IP、自动 HTTPS、可加 Access 认证
 
+## 🌐 网页版模式（默认）
+
+`WEB_CLIENT=1`（默认）时，影巢是一个纯网站：
+
+- 服务端只负责豆瓣元数据、资源检索、分享元数据（`stoken` / 视频文件 / `share_fid_token`），以及无状态的夸克 TV token 转发。
+- 用户在页面里扫码登录**自己的**夸克账号：
+  - **夸克网盘（PC）**：把搜到的视频转存到自己的网盘。
+  - **夸克 TV**：播放夸克压缩转码流，可选极速 / 流畅 / 1080P / 超清 / 2K / 4K。
+- 转存、拉流、播放全部在浏览器里完成，视频字节不经过影巢服务器；登录凭证只保存在浏览器 `localStorage`。
+- 服务端不再使用 `QUARK_COOKIE`，也不会保存任何用户 token。
+- 暂不支持站内播放：移动云盘 / 百度 / 阿里 / UC / 迅雷 / 115 等（保留检索，可复制链接到 App）。
+- 旧的「服务端 Cookie + 播放代理 + `.strm` 导入 + TVBox」在网页版下关闭；设 `WEB_CLIENT=0` 可恢复。
+
+> 浏览器无法对夸克视频 CDN 做跨域并发 Range 拉流，所以网页版播放的是夸克 TV 的渐进式 MP4 转码流，由浏览器直接请求 CDN。
+> 构建时会把 `QUARK_TV_SIGN_KEY` 内联到前端，请勿把构建产物随意分发。
+
 ## 🚀 快速开始
 
 ```bash
@@ -156,7 +172,9 @@ cloudflared tunnel --url http://localhost:8787
 
 | 环境变量 | 说明 |
 |----------|------|
-| `QUARK_COOKIE` | 夸克登录 Cookie（设置页也可填） |
+| `WEB_CLIENT` | 网页版模式（默认 `1`）；设 `0` 恢复服务端 Cookie + 播放代理模式 |
+| `QUARK_TV_SIGN_KEY` | 夸克 TV 签名密钥；网页版构建时内联，TV 扫码与压缩播放需要 |
+| `QUARK_COOKIE` | 夸克登录 Cookie（仅 `WEB_CLIENT=0` 使用） |
 | `APP_SECRET` | 播放链接签名密钥，**生产环境必改** |
 | `HTTPS_PROXY` | 可选出站代理；代理在线时优先使用，离线时自动直连 |
 | `PLAY_PROXY_MODE` | `tunnel`（跟随访问域名，默认）/ `direct`（配合 `PUBLIC_IP` 直连） |

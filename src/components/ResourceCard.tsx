@@ -10,7 +10,7 @@ import {
   ShieldCheck,
   TriangleAlert,
 } from 'lucide-react';
-import type { QuarkFile, Resource, ResolveResponse } from '../types';
+import type { QuarkFile, Resource, ResolveResponse, Subject } from '../types';
 import { api, copyText } from '../api';
 import { useToast } from './Toast';
 import {
@@ -26,6 +26,7 @@ const VIDEO_NAME = /\.(mp4|mkv|avi|mov|m4v|ts|m2ts|webm|flv|wmv|rmvb|rm|iso)$/i;
 
 // 从标题里提取画质/编码信息，不用额外请求
 const QUALITY_RULES: Array<{ label: string; test: RegExp }> = [
+  { label: '枪版/TC', test: /(?:枪版|抢鲜|抢先版|盗摄|盗录|影版|影院版|TS版|TC版|CAMRip|HD-?CAM|HD-?TS|TELESYNC|TELECINE|(?:^|[^A-Za-z])(?:CAM|TS|TC)(?:[^A-Za-z]|$))/i },
   { label: '4K', test: /(^|[^0-9])(2160p|4k|uhd)([^0-9]|$)/i },
   { label: '1080p', test: /1080p/i },
   { label: '720p', test: /720p/i },
@@ -44,10 +45,12 @@ const QUALITY_RULES: Array<{ label: string; test: RegExp }> = [
 
 export function ResourceCard({
   resource,
+  subject,
   onResolved,
   onChecked,
 }: {
   resource: Resource;
+  subject?: Subject;
   onResolved: (resource: Resource, files: QuarkFile[]) => void;
   onChecked: (resource: Resource) => void;
 }) {
@@ -61,7 +64,8 @@ export function ResourceCard({
   const cloudColor = CLOUD_COLORS[resource.cloudType] || CLOUD_COLORS.other;
   const isQuark = resource.cloudType === 'quark';
   const isMobile = resource.cloudType === 'mobile';
-  const isPlayableShare = isQuark || isMobile;
+  // 网页版只有夸克能在浏览器里转存 + 播放；移动云盘等保留检索，播放请到对应 App。
+  const isPlayableShare = isQuark;
   const isDirectVideo = DIRECT_VIDEO.test(resource.url);
 
   const copy = async () => {
@@ -85,7 +89,8 @@ export function ResourceCard({
     }
     setLoadingFiles(true);
     try {
-      const result = await api<ResolveResponse>(`/api/resources/${resource.id}/resolve`, {
+      // 网页版只取分享元数据，文件列表里的 shareFidToken 供浏览器转存使用。
+      const result = await api<ResolveResponse>(`/api/resources/${resource.id}/share`, {
         method: 'POST',
       });
       if (result.error) throw new Error(result.error);
@@ -101,9 +106,25 @@ export function ResourceCard({
   };
 
   const resolve = async () => {
+    if (isDirectVideo) {
+      onResolved(resource, [
+        {
+          fid: 'direct',
+          name: resource.title || '视频直链',
+          size: 0,
+          isDir: false,
+          path: resource.url,
+        },
+      ]);
+      return;
+    }
+    if (!isQuark) {
+      toast.push('网页版只支持夸克站内播放，请复制链接到对应网盘 App 打开', 'info');
+      return;
+    }
     setResolving(true);
     try {
-      const result = await api<ResolveResponse>(`/api/resources/${resource.id}/resolve`, {
+      const result = await api<ResolveResponse>(`/api/resources/${resource.id}/share`, {
         method: 'POST',
       });
       if (result.error) throw new Error(result.error);
@@ -147,8 +168,8 @@ export function ResourceCard({
       <div className="resource-content">
         <div className="resource-topline">
           <span className={`cloud-badge cloud-${resource.cloudType}`}>{cloudLabel}</span>
-          {isMobile ? <span className="playable-badge direct">免登录播放</span> : null}
-          {isQuark ? <span className="playable-badge login">需登录播放</span> : null}
+          {isMobile ? <span className="playable-badge direct">需到 App 播放</span> : null}
+          {isQuark ? <span className="playable-badge login">扫码转存播放</span> : null}
           <span className="channel-badge">{resource.channelName || '未知渠道'}</span>
           <span className={`status-dot ${status.className}`} title={status.hint}>
             {resource.status === 'valid' ? <ShieldCheck size={12} /> : <span />}

@@ -145,6 +145,8 @@ export interface SearchResponse {
   searchedAt: number;
   /** 本次结果偏少，备用源正在后台补充；刷新后可见。 */
   enriching?: boolean;
+  /** 本次结果偏少，正在用原名/别名等关键词后台补充。 */
+  expanding?: boolean;
 }
 
 export interface ResourceChannelStat {

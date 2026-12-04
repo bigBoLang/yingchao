@@ -1,25 +1,35 @@
-import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Check,
+  Cloud,
   Copy,
   ExternalLink,
   FolderOpen,
   Loader2,
+  LockKeyhole,
   MonitorPlay,
   Play,
-  Server,
+  QrCode,
   Smartphone,
   Terminal,
-  Download,
-  AlertCircle,
-  Gauge,
 } from 'lucide-react';
 import type { QuarkFile, Resource } from '../types';
-import { api, absoluteUrl, playAbsoluteUrl, copyText } from '../api';
+import { api, copyText } from '../api';
 import { Modal } from './Modal';
 import { useToast } from './Toast';
 import { VideoPlayer } from './VideoPlayer';
+import { QuarkLoginModal } from './QuarkLoginModal';
 import { formatBytes } from '../lib/format';
+import {
+  QUARK_QUALITIES,
+  QuarkAuthError,
+  ensurePlayable,
+  getQuarkAccount,
+  subscribeQuarkAccount,
+  type PlayResult,
+  type QuarkQuality,
+} from '../lib/quark-client';
 
 function detectPlatform() {
   if (typeof navigator === 'undefined') {
@@ -27,7 +37,9 @@ function detectPlatform() {
   }
   const ua = navigator.userAgent;
   return {
-    ios: /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1),
+    ios:
+      /iPad|iPhone|iPod/.test(ua) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1),
     android: /Android/.test(ua),
     mac: /Macintosh/.test(ua),
     win: /Windows/.test(ua),
@@ -41,7 +53,6 @@ const PLAYER_DOWNLOADS: Record<string, { name: string; url: string; desc: string
   mpv: { name: 'MPV', url: 'https://mpv.io/installation/', desc: '极简命令行播放器，需配合脚本' },
   infuse: { name: 'Infuse', url: 'https://firecore.com/infuse', desc: 'iOS/macOS 顶级播放器，云同步元数据' },
   nplayer: { name: 'nPlayer', url: 'https://nplayer.tv/', desc: 'iOS 付费播放器，格式支持极全' },
-  // Android
   mxplayer: { name: 'MX Player', url: 'https://mxplayer.in/', desc: 'Android 老牌硬解播放器，支持 DTS/AC3' },
   vlcAndroid: { name: 'VLC for Android', url: 'https://www.videolan.org/vlc/download-android.html', desc: 'Android 版 VLC，开源免费' },
   kmplayer: { name: 'KMPlayer', url: 'https://kmplayer.com/', desc: 'Android 多格式播放器，支持云播' },
@@ -49,7 +60,6 @@ const PLAYER_DOWNLOADS: Record<string, { name: string; url: string; desc: string
 
 type PlayerKey = keyof typeof PLAYER_DOWNLOADS;
 
-/** 可作为「默认播放器」的选项；browser 表示留在页面内播放。 */
 const DEFAULT_PLAYER_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'browser', label: '浏览器（页面内播放）' },
   { value: 'iina', label: 'IINA（macOS）' },
@@ -68,24 +78,34 @@ function isExternalPlayer(value: string): value is PlayerKey {
   return value !== 'browser' && value in PLAYER_DOWNLOADS;
 }
 
+// 电影默认打开体积最大的文件；剧集包保持自然顺序，从第一集开始。
+function defaultFileIndex(files: QuarkFile[]): number {
+  if (!files.length) return 0;
+  const episodeLike = files.filter((file) =>
+    /(?:^|[^a-z0-9])(?:s\d{1,2}e\d{1,3}|e\d{1,3}|ep\d{1,3}|第\s*\d+\s*[集话話]|\d{1,4}\s*集)/i.test(
+      file.name,
+    ),
+  ).length;
+  if (episodeLike >= 2) return 0;
+  let best = 0;
+  files.forEach((file, index) => {
+    if ((file.size || 0) > (files[best].size || 0)) best = index;
+  });
+  return best;
+}
+
 function tryOpenProtocol(url: string, fallbackUrl: string, playerKey: PlayerKey): void {
-  // 尝试打开协议
   const link = document.createElement('a');
   link.href = url;
   link.style.display = 'none';
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-
-  // 1.5 秒后检查是否跳转成功（页面可见性变化或 focus 丢失）
   const timer = window.setTimeout(() => {
-    // 如果协议没唤起应用，浏览器通常会停在当前页，弹一个下载提示
     if (confirm(`${PLAYER_DOWNLOADS[playerKey].name} 似乎未安装或未响应，是否前往下载页面？`)) {
       window.open(fallbackUrl, '_blank', 'noopener,noreferrer');
     }
   }, 1500);
-
-  // 如果页面失去焦点（应用被唤起），清除定时器
   const onBlur = () => {
     window.clearTimeout(timer);
     window.removeEventListener('blur', onBlur);
@@ -105,17 +125,16 @@ export function PlayerModal({
   onClose: () => void;
 }) {
   const toast = useToast();
-  const [selected, setSelected] = useState(0);
+  const [selected, setSelected] = useState(() => defaultFileIndex(files));
+  const [quality, setQuality] = useState<QuarkQuality>('high');
+  const [result, setResult] = useState<PlayResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [needLogin, setNeedLogin] = useState<'pc' | 'tv' | null>(null);
+  const [loginOpen, setLoginOpen] = useState(false);
+  const [loginTab, setLoginTab] = useState<'pc' | 'tv'>('pc');
+  const [account, setAccount] = useState(getQuarkAccount);
   const [copied, setCopied] = useState(false);
-  const [playUrl, setPlayUrl] = useState('');
-  const [playFormat, setPlayFormat] = useState<'hls' | 'video' | undefined>();
-  const [directUrl, setDirectUrl] = useState('');
-  const [resolving, setResolving] = useState(false);
-  const [resolveError, setResolveError] = useState('');
-  const [netSpeed, setNetSpeed] = useState(0);
-  const [netBytes, setNetBytes] = useState(0);
-  const [netConcurrency, setNetConcurrency] = useState(0);
-  const [configLoaded, setConfigLoaded] = useState(false);
   const [player, setPlayer] = useState({
     iina: true,
     vlc: true,
@@ -130,8 +149,10 @@ export function PlayerModal({
     defaultExternal: 'browser',
   });
   const platform = useMemo(() => detectPlatform(), []);
+  const [forceBrowser, setForceBrowser] = useState(false);
 
-  // 播放记录：同一部片只保留一条，进度以最近一次播放为准。
+  useEffect(() => subscribeQuarkAccount(() => setAccount(getQuarkAccount())), []);
+
   const saveHistory = useCallback(
     (position?: number, duration?: number) => {
       const subjectId = subject?.id || resource.subjectId;
@@ -154,20 +175,16 @@ export function PlayerModal({
     [subject?.id, subject?.title, subject?.poster, resource.subjectId, resource.id, resource.title],
   );
 
-  // 拿到播放地址即记一条「看过」，即使只用外部播放器播放也能出现在历史里。
   useEffect(() => {
-    if (playUrl) saveHistory();
-  }, [playUrl, saveHistory]);
+    if (result?.url) saveHistory();
+  }, [result?.url, saveHistory]);
 
   useEffect(() => {
-    api<{
-      player: typeof player;
-    }>('/api/config')
-      .then((data) => {
-        setPlayer((current) => ({ ...current, ...data.player }));
-        setConfigLoaded(true);
-      })
-      .catch(() => setConfigLoaded(true));
+    api<{ player: typeof player }>('/api/config')
+      .then((data) => setPlayer((current) => ({ ...current, ...data.player })))
+      .catch(() => {
+        // 配置读取失败时使用默认播放器列表
+      });
   }, []);
 
   const file = files[selected];
@@ -175,138 +192,69 @@ export function PlayerModal({
   const isMobile = resource.cloudType === 'mobile';
   const { ios, android, mac, win } = platform;
 
+  // 浏览器直连夸克：先自动转存，再拿 TV 压缩流或原文件直链。
   useEffect(() => {
     if (!file) {
-      setPlayUrl('');
-      setPlayFormat(undefined);
-      setDirectUrl('');
-      setResolveError('');
-      setResolving(false);
+      setResult(null);
+      setError('');
+      setNeedLogin(null);
+      setLoading(false);
       return;
     }
-    const localUrl = file.proxyUrl ? playAbsoluteUrl(file.proxyUrl) : file.directUrl || '';
-    if (localUrl) {
-      setPlayUrl(localUrl);
-      setDirectUrl(file.directUrl || '');
-      setPlayFormat(
-        /\.m3u8(\?|$)/i.test(file.directUrl || file.proxyUrl || '') ? 'hls' : 'video',
-      );
-      setResolveError('');
-      setResolving(false);
-      return;
-    }
-    if (!file.fid) {
-      setPlayUrl('');
-      setPlayFormat(undefined);
-      setDirectUrl('');
-      setResolveError('没有拿到文件 ID，请重新解析资源');
-      setResolving(false);
-      return;
-    }
-    // 等 /api/config 返回后再解析，避免默认线路先按 transcode 请求一次。
-    if (!configLoaded) {
-      setResolving(true);
-      return;
-    }
-
     let cancelled = false;
-    setPlayUrl('');
-    setPlayFormat(undefined);
-    setResolveError('');
-    setResolving(true);
-    api<{
-      proxyUrl?: string;
-      directUrl?: string;
-      format?: 'hls' | 'video';
-    }>(`/api/resources/${resource.id}/play`, {
-      method: 'POST',
-      body: JSON.stringify({
-        fid: file.fid,
-        name: file.name,
-        size: file.size,
-        // 只保留原画线路：8MB 大分片，由服务端按签名 token 做多线程并发。
-        line: 'original',
-        chunkMb: 16,
-      }),
-    })
-      .then((result) => {
+    setLoading(true);
+    setError('');
+    setNeedLogin(null);
+    setResult(null);
+    ensurePlayable(resource, file, quality)
+      .then((next) => {
         if (cancelled) return;
-        if (!result.proxyUrl) throw new Error('服务端没有返回播放地址');
-        setPlayUrl(playAbsoluteUrl(result.proxyUrl));
-        setDirectUrl(result.directUrl || '');
-        setPlayFormat(
-          result.format || (/\.m3u8(\?|$)/i.test(result.proxyUrl) ? 'hls' : 'video'),
-        );
+        setResult(next);
       })
-      .catch((error: unknown) => {
-        if (!cancelled) {
-          setResolveError(error instanceof Error ? error.message : String(error));
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        if (err instanceof QuarkAuthError) {
+          setNeedLogin(err.kind);
+          setError(err.message);
+        } else {
+          setError(err instanceof Error ? err.message : String(err));
         }
       })
       .finally(() => {
-        if (!cancelled) setResolving(false);
+        if (!cancelled) setLoading(false);
       });
-
     return () => {
       cancelled = true;
     };
-  }, [file?.fid, file?.proxyUrl, file?.directUrl, resource.id, configLoaded]);
+  }, [file?.fid, resource.id, quality, account.pc?.accessToken, account.tv?.accessToken]);
 
-  // 从代理播放地址里取 token，用于查询服务端实时流量。
-  const playToken = useMemo(() => {
-    if (!playUrl) return '';
-    try {
-      const match = new URL(playUrl).pathname.match(/^\/api\/play\/(.+)$/);
-      return match ? match[1] : '';
-    } catch {
-      return '';
-    }
-  }, [playUrl]);
-
-  useEffect(() => {
-    // HLS 由多个分片 token 组成，这里只统计单文件的代理播放。
-    if (!playToken || playFormat === 'hls') {
-      setNetSpeed(0);
-      setNetBytes(0);
-      setNetConcurrency(0);
-      return;
-    }
-    let cancelled = false;
-    const tick = async () => {
-      try {
-        const stats = await api<{ bytes: number; speed: number; concurrency?: number }>(
-          `/api/play-stats/${encodeURIComponent(playToken)}`,
-        );
-        if (cancelled) return;
-        setNetSpeed(stats.speed);
-        setNetBytes(stats.bytes);
-        setNetConcurrency(stats.concurrency || 0);
-      } catch {
-        // 统计失败不影响播放
-      }
-    };
-    void tick();
-    const timer = window.setInterval(tick, 1000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [playToken, playFormat]);
-
+  const playUrl = result?.url || '';
+  const playFormat: 'hls' | 'video' = /\.m3u8(\?|$)/i.test(playUrl) ? 'hls' : 'video';
   const lineUrl = playUrl;
+
   const protocols = useMemo<Record<PlayerKey, string>>(
     () => ({
       iina: lineUrl ? `iina://weblink?url=${encodeURIComponent(lineUrl)}` : '',
-      // macOS VLC 用 vlc://，iOS/Android 用 x-callback-url
-      vlc: lineUrl ? (ios || android ? `vlc-x-callback://x-callback-url/stream?url=${encodeURIComponent(lineUrl)}` : `vlc://${lineUrl}`) : '',
+      vlc: lineUrl
+        ? ios || android
+          ? `vlc-x-callback://x-callback-url/stream?url=${encodeURIComponent(lineUrl)}`
+          : `vlc://${lineUrl}`
+        : '',
       potplayer: lineUrl ? `potplayer://${lineUrl}` : '',
       infuse: lineUrl ? `infuse://x-callback-url/play?url=${encodeURIComponent(lineUrl)}` : '',
       vlcIos: lineUrl ? `vlc-x-callback://x-callback-url/stream?url=${encodeURIComponent(lineUrl)}` : '',
-      nplayer: lineUrl ? lineUrl.replace(/^https?:/, 'nplayer-https:').replace(/^http:/, 'nplayer-http:') : '',
-      // Android players
-      mxplayer: lineUrl ? `intent:${encodeURIComponent(lineUrl)}#Intent;package=com.mxtech.videoplayer.ad;scheme=https;end` : '',
-      vlcAndroid: lineUrl ? `intent:${encodeURIComponent(lineUrl)}#Intent;package=org.videolan.vlc;scheme=https;end` : '',
-      kmplayer: lineUrl ? `intent:${encodeURIComponent(lineUrl)}#Intent;package=com.kmplayer;scheme=https;end` : '',
+      nplayer: lineUrl
+        ? lineUrl.replace(/^https?:/, 'nplayer-https:').replace(/^http:/, 'nplayer-http:')
+        : '',
+      mxplayer: lineUrl
+        ? `intent:${encodeURIComponent(lineUrl)}#Intent;package=com.mxtech.videoplayer.ad;scheme=https;end`
+        : '',
+      vlcAndroid: lineUrl
+        ? `intent:${encodeURIComponent(lineUrl)}#Intent;package=org.videolan.vlc;scheme=https;end`
+        : '',
+      kmplayer: lineUrl
+        ? `intent:${encodeURIComponent(lineUrl)}#Intent;package=com.kmplayer;scheme=https;end`
+        : '',
     }),
     [lineUrl, ios, android],
   );
@@ -328,27 +276,18 @@ export function PlayerModal({
     tryOpenProtocol(protocolUrl, download.url, playerKey);
   }, []);
 
-  // 外部播放器走本机代理地址：代理会把一个 Range 拆成多连接并发拉取，
-  // 单靠播放器直连 CDN 只有一条连接，4K 原盘的瞬时码率根本喂不满。
-  // 同时给 mpv 一份大缓存参数，提前吃进 60 秒 / 512MB，抗住码率尖峰。
   const mpvCommand = playUrl
     ? `mpv --cache=yes --demuxer-max-bytes=512MiB --demuxer-readahead-secs=60 --hwdec=auto-safe "${playUrl}"`
     : '';
   const defaultPlayer = player.defaultExternal || 'browser';
-  // 配置了默认外部播放器时，解析完直链直接调起它，页面内不再重复拉流。
-  const [forceBrowser, setForceBrowser] = useState(false);
   const autoExternal = isExternalPlayer(defaultPlayer) && !forceBrowser;
 
   useEffect(() => {
     setForceBrowser(false);
   }, [file?.fid]);
 
-  // 每次拿到新的播放地址，就用「默认播放器」直接打开一次；
-  // 同一个地址只自动打开一次，切换线路或换文件时才再次调起。
   const autoOpenedUrl = useRef('');
   useEffect(() => {
-    // 等 /api/config 拿到真实的默认播放器后再判断，避免先用占位值误调起。
-    if (!configLoaded) return;
     if (!lineUrl) return;
     if (!isExternalPlayer(defaultPlayer)) return;
     if (autoOpenedUrl.current === lineUrl) return;
@@ -360,33 +299,7 @@ export function PlayerModal({
     }
     const protocol = protocols[defaultPlayer];
     if (protocol) handlePlayerClick(defaultPlayer, protocol);
-  }, [lineUrl, defaultPlayer, protocols, handlePlayerClick, mpvCommand, playUrl, configLoaded]);
-
-  // 导入 .strm 到媒体库目录：Emby 扫描后即可直接播放（地址长期有效）。
-  const exportStrm = async () => {
-    if (!file?.fid) {
-      toast.push('请先选择一个视频文件', 'error');
-      return;
-    }
-    try {
-      const result = await api<{ ok?: boolean; path?: string; error?: string }>('/api/strm/export', {
-        method: 'POST',
-        body: JSON.stringify({
-          resourceId: resource.id,
-          fid: file.fid,
-          name: file.name,
-          size: file.size,
-          title: subject?.title || resource.title,
-          year: resource.year,
-          mediaType: resource.mediaType,
-        }),
-      });
-      if (result.error) throw new Error(result.error);
-      toast.push(`已写入 ${result.path || '媒体库'}${(result as any).embyRefreshed ? '，Emby 已刷新' : ''}`, 'success');
-    } catch (error) {
-      toast.push(error instanceof Error ? error.message : '导入失败', 'error');
-    }
-  };
+  }, [lineUrl, defaultPlayer, protocols, handlePlayerClick, mpvCommand, playUrl]);
 
   const saveDefaultPlayer = async (value: string) => {
     const next = { ...player, defaultExternal: value };
@@ -402,334 +315,341 @@ export function PlayerModal({
           : '以后点击播放将在页面内播放',
         'success',
       );
-    } catch (error) {
-      toast.push(error instanceof Error ? error.message : '保存默认播放器失败', 'error');
+    } catch (err) {
+      toast.push(err instanceof Error ? err.message : '保存默认播放器失败', 'error');
     }
   };
 
+  const pcLogged = Boolean(account.pc);
+  const tvLogged = Boolean(account.tv);
+
   return (
-    <Modal
-      title={file?.name || '播放资源'}
-      subtitle={resource.title || resource.cloudType}
-      onClose={onClose}
-      wide
-      footer={
-        <div className="player-footer">
-          <span>
-            <Server size={14} />
-            播放地址经由本机代理转发，服务关闭后将失效
-          </span>
-          {resource.password ? <span className="password-chip">提取码 {resource.password}</span> : null}
-        </div>
-      }
-    >
-      <div className="player-layout">
-        <div className="player-main">
-          {playUrl ? (
+    <>
+      <Modal
+        title={file?.name || '播放资源'}
+        subtitle={resource.title || resource.cloudType}
+        onClose={onClose}
+        wide
+        footer={
+          <div className="player-footer">
+            <span>
+              <Cloud size={14} />
+              播放流直接来自夸克 CDN，不经过影巢服务端
+            </span>
+            {resource.password ? (
+              <span className="password-chip">提取码 {resource.password}</span>
+            ) : null}
+          </div>
+        }
+      >
+        <div className="player-layout">
+          <div className="player-main">
             <div className="player-lines">
               <span className="line-group">画质</span>
-              <span className="chip active">原画</span>
-              {playFormat !== 'hls' ? (
-                <>
-                  <span
-                    className="line-hint"
-                    title={netBytes ? `本次已接收 ${formatBytes(netBytes)}` : undefined}
-                  >
-                    <Gauge size={12} />
-                    网速{' '}
-                    {netSpeed > 0
-                      ? `${(netSpeed / 1048576).toFixed(1)} MB/s · ${Math.round((netSpeed * 8) / 1e6)} Mbps`
-                      : netBytes > 0
-                        ? '0 MB/s'
-                        : '统计中…'}
-                  </span>
-                  <span className="line-hint">
-                    线程数 {netConcurrency > 0 ? `${netConcurrency} 路` : '—'}
-                  </span>
-                </>
+              {QUARK_QUALITIES.map((item) => (
+                <button
+                  type="button"
+                  key={item.value}
+                  className={`chip ${quality === item.value ? 'active' : ''}`}
+                  onClick={() => setQuality(item.value)}
+                  disabled={loading}
+                >
+                  {item.label}
+                </button>
+              ))}
+              {result ? (
+                <span className="line-hint player-source-hint">
+                  {result.via === 'tv' ? `TV 压缩流 · ${result.resolution}` : `原文件 · ${result.resolution}`}
+                </span>
+              ) : null}
+              {pcLogged && !tvLogged ? (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm player-tv-login"
+                  onClick={() => {
+                    setLoginTab('tv');
+                    setLoginOpen(true);
+                  }}
+                >
+                  <QrCode size={14} />
+                  登录 TV 压缩画质
+                </button>
               ) : null}
             </div>
-          ) : null}
 
-          {playUrl && !autoExternal && /\.(mkv|iso|m2ts|ts)$/i.test(file?.name || '') ? (
-            <div className="player-lines">
-              <span className="line-hint">
-                浏览器通常解不了 MKV / H.265 原盘，卡顿或黑屏时请用下方的 IINA、MPV 或 VLC 播放
-              </span>
-            </div>
-          ) : null}
+            {result?.warning ? (
+              <div className="player-warning">
+                <AlertCircle size={15} />
+                {result.warning}
+              </div>
+            ) : null}
 
-          {playUrl && autoExternal ? (
-            <div className="player-placeholder">
-              <ExternalLink size={34} />
-              <p>
-                {defaultPlayer === 'mpv'
-                  ? '已复制 MPV 命令'
-                  : `已用 ${PLAYER_DOWNLOADS[defaultPlayer as PlayerKey].name} 打开`}
-              </p>
-              <span>
-                {defaultPlayer === 'mpv'
-                  ? '把命令粘贴到终端即可播放；想留在页面内播放可以点下面的按钮。'
-                  : '外部播放器会接管播放，页面内不再重复拉流；想留在页面内可以点下面的按钮。'}
-              </span>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => setForceBrowser(true)}
-              >
-                <MonitorPlay size={15} />
-                改用浏览器播放
-              </button>
-            </div>
-          ) : playUrl ? (
-            <VideoPlayer
-              key={playUrl}
-              src={playUrl}
-              format={playFormat}
-              onProgress={(position, duration) => saveHistory(position, duration)}
-            />
-          ) : (
-            <div className="player-placeholder">
-              {resolving ? <Loader2 size={34} className="spin" /> : <MonitorPlay size={34} />}
-              <p>
-                {resolving
-                  ? isMobile
-                    ? '正在获取移动云盘播放地址…'
-                    : '正在转存并获取直链…'
-                  : resolveError
-                    ? '暂时无法播放'
-                    : '没有拿到可播放直链'}
-              </p>
-              <span>
-                {resolving
-                  ? isMobile
-                    ? '移动云盘会返回 HLS 流，经影巢代理后即可在浏览器播放。'
-                    : '首次播放会把文件转存到你的夸克「影巢播放缓存」目录，通常需要几秒。'
-                  : resolveError || '可以复制分享链接，到对应网盘 App 或网页中打开。'}
-              </span>
-            </div>
-          )}
-
-          <div className="player-actions">
-            {lineUrl ? (
-              <>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => copy(lineUrl, '播放地址已复制')}>
-                  {copied ? <Check size={15} /> : <Copy size={15} />}
-                  复制直链
-                </button>
+            {playUrl && autoExternal ? (
+              <div className="player-placeholder">
+                <ExternalLink size={34} />
+                <p>
+                  {defaultPlayer === 'mpv'
+                    ? '已复制 MPV 命令'
+                    : `已用 ${PLAYER_DOWNLOADS[defaultPlayer as PlayerKey].name} 打开`}
+                </p>
+                <span>
+                  {defaultPlayer === 'mpv'
+                    ? '把命令粘贴到终端即可播放；想留在页面内播放可以点下面的按钮。'
+                    : '外部播放器会接管播放，页面内不再重复拉流；想留在页面内可以点下面的按钮。'}
+                </span>
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
-                  onClick={() => void exportStrm()}
-                  title="把当前文件导入 Emby 媒体库（.strm，地址长期有效）"
+                  onClick={() => setForceBrowser(true)}
                 >
-                  <FolderOpen size={15} />
-                  导入到媒体库
+                  <MonitorPlay size={15} />
+                  改用浏览器播放
                 </button>
-                {!ios && !android ? (
-                  <>
-                    {/* macOS 首选 IINA */}
-                    {mac && player.iina ? (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => handlePlayerClick('iina', protocols.iina)}
-                        title="macOS 推荐：IINA"
-                      >
-                        <ExternalLink size={15} />
-                        IINA
-                      </button>
-                    ) : null}
-                    {/* Windows 首选 PotPlayer / VLC */}
-                    {win && player.potplayer ? (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => handlePlayerClick('potplayer', protocols.potplayer)}
-                        title="Windows 推荐：PotPlayer"
-                      >
-                        <ExternalLink size={15} />
-                        PotPlayer
-                      </button>
-                    ) : null}
-                    {player.vlc ? (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => handlePlayerClick('vlc', protocols.vlc)}
-                        title="跨平台：VLC (x-callback-url)"
-                      >
-                        <ExternalLink size={15} />
-                        VLC
-                      </button>
-                    ) : null}
-                    {mac && player.iina ? null : (
-                      player.iina ? (
+              </div>
+            ) : playUrl ? (
+              <VideoPlayer
+                key={playUrl}
+                src={playUrl}
+                format={playFormat}
+                onProgress={(position, duration) => saveHistory(position, duration)}
+              />
+            ) : (
+              <div className="player-placeholder">
+                {loading ? (
+                  <Loader2 size={34} className="spin" />
+                ) : needLogin === 'pc' ? (
+                  <LockKeyhole size={34} />
+                ) : (
+                  <MonitorPlay size={34} />
+                )}
+                <p>
+                  {loading
+                    ? '正在转存并解析播放地址…'
+                    : needLogin === 'pc'
+                      ? '请先登录夸克网盘'
+                      : error
+                        ? '暂时无法播放'
+                        : '没有拿到可播放地址'}
+                </p>
+                <span>
+                  {loading
+                    ? '首次播放会把文件转存到你的夸克网盘，通常需要几秒；之后会直接复用。'
+                    : needLogin === 'pc'
+                      ? '登录只保存在本机浏览器，转存和播放都在你的账号里完成。'
+                      : error || '可以复制分享链接，到夸克 App 或网页中打开。'}
+                </span>
+                {needLogin ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      setLoginTab(needLogin === 'tv' ? 'tv' : 'pc');
+                      setLoginOpen(true);
+                    }}
+                  >
+                    <QrCode size={15} />
+                    扫码登录夸克
+                  </button>
+                ) : null}
+              </div>
+            )}
+
+            <div className="player-actions">
+              {lineUrl ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => copy(lineUrl, '播放地址已复制')}
+                  >
+                    {copied ? <Check size={15} /> : <Copy size={15} />}
+                    复制直链
+                  </button>
+                  {!ios && !android ? (
+                    <>
+                      {mac && player.iina ? (
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
                           onClick={() => handlePlayerClick('iina', protocols.iina)}
+                          title="macOS 推荐：IINA"
                         >
                           <ExternalLink size={15} />
                           IINA
                         </button>
-                      ) : null
-                    )}
-                    {win && player.potplayer ? null : (
-                      player.potplayer ? (
+                      ) : null}
+                      {win && player.potplayer ? (
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
                           onClick={() => handlePlayerClick('potplayer', protocols.potplayer)}
+                          title="Windows 推荐：PotPlayer"
                         >
                           <ExternalLink size={15} />
                           PotPlayer
                         </button>
-                      ) : null
-                    )}
-                    {player.mpv ? (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => copy(mpvCommand || `mpv "${playUrl}"`, '已复制 MPV 命令')}
-                      >
-                        <Terminal size={15} />
-                        MPV 命令
-                      </button>
-                    ) : null}
-                  </>
-                ) : android ? (
-                  <>
-                    {/* Android 首选 MX Player / VLC */}
-                    {player.mxplayer ? (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => handlePlayerClick('mxplayer', protocols.mxplayer)}
-                        title="Android 推荐：MX Player"
-                      >
-                        <Smartphone size={15} />
-                        MX Player
-                      </button>
-                    ) : null}
-                    {player.vlcAndroid ? (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => handlePlayerClick('vlcAndroid', protocols.vlcAndroid)}
-                        title="Android：VLC for Android"
-                      >
-                        <Smartphone size={15} />
-                        VLC
-                      </button>
-                    ) : null}
-                    {player.kmplayer ? (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => handlePlayerClick('kmplayer', protocols.kmplayer)}
-                        title="Android：KMPlayer"
-                      >
-                        <Smartphone size={15} />
-                        KMPlayer
-                      </button>
-                    ) : null}
-                  </>
-                ) : (
-                  <>
-                    {player.infuse ? (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => handlePlayerClick('infuse', protocols.infuse)}
-                      >
-                        <Smartphone size={15} />
-                        Infuse
-                      </button>
-                    ) : null}
-                    {player.vlcIos ? (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => handlePlayerClick('vlc', protocols.vlcIos)}
-                      >
-                        <Smartphone size={15} />
-                        VLC
-                      </button>
-                    ) : null}
-                    {player.nplayer ? (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => handlePlayerClick('nplayer', protocols.nplayer)}
-                      >
-                        <Smartphone size={15} />
-                        nPlayer
-                      </button>
-                    ) : null}
-                  </>
-                )}
-              </>
-            ) : null}
-            <a className="btn btn-ghost btn-sm" href={shareUrl} target="_blank" rel="noreferrer">
-              <FolderOpen size={15} />
-              打开原分享
-            </a>
-            {lineUrl ? (
-              <label className="player-default-pick" title="选定后，以后点击播放会直接用这个播放器打开">
-                <span>默认播放器</span>
-                <select
-                  value={defaultPlayer}
-                  onChange={(event) => void saveDefaultPlayer(event.target.value)}
+                      ) : null}
+                      {player.vlc ? (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => handlePlayerClick('vlc', protocols.vlc)}
+                          title="跨平台：VLC"
+                        >
+                          <ExternalLink size={15} />
+                          VLC
+                        </button>
+                      ) : null}
+                      {player.mpv ? (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => copy(mpvCommand || `mpv "${playUrl}"`, '已复制 MPV 命令')}
+                        >
+                          <Terminal size={15} />
+                          MPV 命令
+                        </button>
+                      ) : null}
+                    </>
+                  ) : android ? (
+                    <>
+                      {player.mxplayer ? (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => handlePlayerClick('mxplayer', protocols.mxplayer)}
+                        >
+                          <Smartphone size={15} />
+                          MX Player
+                        </button>
+                      ) : null}
+                      {player.vlcAndroid ? (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => handlePlayerClick('vlcAndroid', protocols.vlcAndroid)}
+                        >
+                          <Smartphone size={15} />
+                          VLC
+                        </button>
+                      ) : null}
+                      {player.kmplayer ? (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => handlePlayerClick('kmplayer', protocols.kmplayer)}
+                        >
+                          <Smartphone size={15} />
+                          KMPlayer
+                        </button>
+                      ) : null}
+                    </>
+                  ) : (
+                    <>
+                      {player.infuse ? (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => handlePlayerClick('infuse', protocols.infuse)}
+                        >
+                          <Smartphone size={15} />
+                          Infuse
+                        </button>
+                      ) : null}
+                      {player.vlcIos ? (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => handlePlayerClick('vlc', protocols.vlcIos)}
+                        >
+                          <Smartphone size={15} />
+                          VLC
+                        </button>
+                      ) : null}
+                      {player.nplayer ? (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => handlePlayerClick('nplayer', protocols.nplayer)}
+                        >
+                          <Smartphone size={15} />
+                          nPlayer
+                        </button>
+                      ) : null}
+                    </>
+                  )}
+                </>
+              ) : null}
+              <a className="btn btn-ghost btn-sm" href={shareUrl} target="_blank" rel="noreferrer">
+                <FolderOpen size={15} />
+                打开原分享
+              </a>
+              {lineUrl ? (
+                <label
+                  className="player-default-pick"
+                  title="选定后，以后点击播放会直接用这个播放器打开"
                 >
-                  {DEFAULT_PLAYER_OPTIONS.map((item) => (
-                    <option key={item.value} value={item.value}>
-                      {item.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : null}
+                  <span>默认播放器</span>
+                  <select
+                    value={defaultPlayer}
+                    onChange={(event) => void saveDefaultPlayer(event.target.value)}
+                  >
+                    {DEFAULT_PLAYER_OPTIONS.map((item) => (
+                      <option key={item.value} value={item.value}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
+            </div>
+
+            <p className="player-tip">
+              {isMobile
+                ? '移动云盘资源请复制链接到对应 App 打开；网页版目前只支持夸克站内直连播放。'
+                : pcLogged
+                  ? '首次播放会自动把文件转存到你的夸克网盘，之后直接复用。想得到更快的压缩画质，可以登录夸克 TV。'
+                  : '网页版需要先扫码登录夸克网盘（仅保存于本机浏览器），才能把资源转存到你自己账号下并播放。'}
+              {ios
+                ? ' iOS 首次点击会弹系统「打开 VLC/Infuse？」询问，允许后再点一次即可播放 MKV/H.265。'
+                : android
+                  ? ' Android 首次点击会弹系统「打开 MX Player/VLC？」询问，允许后再点一次即可播放 MKV/H.265。'
+                  : ' 浏览器无法播放 MKV / H.265 时，请改用 IINA 或 VLC。'}
+            </p>
           </div>
 
-          <p className="player-tip">
-            {isMobile
-              ? '移动云盘分享会返回 HLS 播放列表，影巢会把播放列表和分片统一代理到本机，浏览器、IINA、VLC 都可以直接播放。'
-              : '夸克分享首次播放会按需转存到你的「影巢播放缓存」目录，之后再次播放会直接复用。'}
-            {ios
-              ? ' iOS 首次点击会弹系统「打开 VLC/Infuse？」询问，允许后再点一次即可播放 MKV/H.265。'
-              : android
-                ? ' Android 首次点击会弹系统「打开 MX Player/VLC？」询问，允许后再点一次即可播放 MKV/H.265。'
-                : ' 浏览器无法播放 MKV / H.265 时，请改用 IINA 或 VLC。'}
-            外部播放器需要先在「设置 → 播放器」中启用。
-          </p>
+          <aside className="player-files">
+            <div className="player-files-head">
+              <h3>文件列表</h3>
+              <span>{files.length} 个</span>
+            </div>
+            <div className="player-file-list">
+              {files.map((entry, index) => (
+                <button
+                  type="button"
+                  key={`${entry.fid}-${entry.name}`}
+                  className={`player-file ${index === selected ? 'active' : ''}`}
+                  onClick={() => setSelected(index)}
+                >
+                  <span className="player-file-icon">
+                    <Play size={14} />
+                  </span>
+                  <span className="player-file-name">{entry.name}</span>
+                  <span className="player-file-size">
+                    {entry.sizeLabel || formatBytes(entry.size) || '播放'}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </aside>
         </div>
+      </Modal>
 
-        <aside className="player-files">
-          <div className="player-files-head">
-            <h3>文件列表</h3>
-            <span>{files.length} 个</span>
-          </div>
-          <div className="player-file-list">
-            {files.map((entry, index) => (
-              <button
-                type="button"
-                key={`${entry.fid}-${entry.name}`}
-                className={`player-file ${index === selected ? 'active' : ''}`}
-                onClick={() => setSelected(index)}
-              >
-                <span className="player-file-icon">
-                  <Play size={14} />
-                </span>
-                <span className="player-file-name">{entry.name}</span>
-                <span className="player-file-size">
-                  {entry.sizeLabel || formatBytes(entry.size) || '播放'}
-                </span>
-              </button>
-            ))}
-          </div>
-        </aside>
-      </div>
-    </Modal>
+      <QuarkLoginModal
+        open={loginOpen}
+        initialTab={loginTab}
+        onClose={() => setLoginOpen(false)}
+      />
+    </>
   );
 }

@@ -155,6 +155,8 @@ export interface SearchResponse {
   searchedAt: number;
   /** 本次结果偏少，备用源正在后台补充；刷新后可见。 */
   enriching?: boolean;
+  /** 本次结果偏少，正在用原名/别名等关键词后台补充。 */
+  expanding?: boolean;
 }
 
 export interface ResourceChannelStat {
@@ -190,6 +192,8 @@ export interface SearchSuggestResponse {
 }
 
 export interface SettingsResponse {
+  /** 网页版：服务端只做检索，账号/转存/播放在浏览器完成。 */
+  webClientMode?: boolean;
   quarkCookieSet: boolean;
   quarkCookiePreview: string;
   quarkTv: {
@@ -225,6 +229,8 @@ export interface RuntimeSettings {
   validateHours: number;
   hotRefreshHours: number;
   hotRefreshLimit: number;
+  cacheRefreshHours: number;
+  cacheRefreshLimit: number;
   historyRefreshHours: number;
   speedProbeHours: number;
   schedulerEnabled: boolean;
@@ -310,9 +316,21 @@ export interface QuarkFile {
   size: number;
   isDir: boolean;
   path: string;
+  /** 分享文件凭证，浏览器转存（saveas）时需要。 */
+  shareFidToken?: string;
   directUrl?: string;
   proxyUrl?: string;
   sizeLabel?: string;
+}
+
+/** 网页版从 /api/resources/:id/share 拿到的只读分享元数据。 */
+export interface ShareMeta {
+  shareId: string;
+  password: string;
+  stoken: string;
+  title: string;
+  totalFiles: number;
+  files: QuarkFile[];
 }
 
 export interface ResolveResponse {

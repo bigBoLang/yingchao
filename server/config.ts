@@ -58,12 +58,24 @@ export const config = {
   ),
   enableQuarkPanSo: process.env.ENABLE_QUARKPANSO !== 'false',
   quarkCookie: process.env.QUARK_COOKIE || '',
+  // 网页版模式：服务端只做检索 + 分享元数据，夸克账号/转存/播放全部在浏览器完成。
+  // 用 WEB_CLIENT=0 可恢复原来的「服务端 Cookie + 播放代理」模式。
+  webClientMode: process.env.WEB_CLIENT !== '0',
+  // TV 线路的客户端签名密钥。网页版浏览器需要直接调用 TV 接口，构建时会内联到前端；
+  // 服务端只用它完成无状态的 token 换取转发。
+  quarkTvSignKey: process.env.QUARK_TV_SIGN_KEY || '',
   searchCacheHours: num(process.env.SEARCH_CACHE_HOURS, 12),
   metadataCacheHours: num(process.env.METADATA_CACHE_HOURS, 24),
   collectionRefreshHours: num(process.env.COLLECTION_REFRESH_HOURS, 6),
   hotRefreshHours: num(process.env.HOT_REFRESH_HOURS, 6),
   validateHours: num(process.env.VALIDATE_HOURS, 3),
   hotRefreshLimit: num(process.env.HOT_REFRESH_LIMIT, 12),
+  // 榜单覆盖：每轮为若干「还没有资源」的榜单条目补检索，避免列表大量空标签。
+  coverageRefreshHours: num(process.env.COVERAGE_REFRESH_HOURS, 6),
+  coverageRefreshLimit: num(process.env.COVERAGE_REFRESH_LIMIT, 24),
+  // 缓存资源刷新：把已经有资源的作品按「最久没搜」轮换重搜，补充新链接/新画质。
+  cacheRefreshHours: num(process.env.CACHE_REFRESH_HOURS, 6),
+  cacheRefreshLimit: num(process.env.CACHE_REFRESH_LIMIT, 16),
   validateBatch: num(process.env.VALIDATE_BATCH, 60),
   schedulerEnabled: process.env.SCHEDULER_ENABLED !== 'false',
   appSecret: process.env.APP_SECRET || '',
@@ -85,6 +97,10 @@ export const config = {
   playProxyMode: (process.env.PLAY_PROXY_MODE as 'tunnel' | 'direct') || 'tunnel',
   // 直连模式下的公网/IP 地址（不含协议和端口，如 192.168.1.100 或 yingchao.example.com）
   publicIp: process.env.PUBLIC_IP || '',
+  // 可选：显式指定播放地址前缀（含协议、端口、路径）。
+  // 页面走 Cloudflare Tunnel、但视频需要绕过隧道直连时很有用，例如
+  // https://emby.example.com:38456/yc
+  playBaseUrl: (process.env.PLAY_BASE_URL || '').replace(/\/+$/, ''),
   // 从公网域名访问且客户端和服务器在同一家庭网络时，自动跳到局域网直连（播放不再绕 Cloudflare）
   autoLanRedirect: process.env.AUTO_LAN_REDIRECT !== 'false',
   // 有多块网卡时可手动指定局域网地址，不填则自动选择 en0 / 192.168.x

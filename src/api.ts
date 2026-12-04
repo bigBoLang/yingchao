@@ -44,8 +44,10 @@ export function setPlayBaseUrl(url: string): void {
 export function playAbsoluteUrl(path: string): string {
   if (!path) return '';
   if (/^https?:\/\//i.test(path)) return path;
-  const base = getPlayBaseUrl();
-  return new URL(path, base).href;
+  // 手动拼接而不是 new URL(path, base)：播放前缀可能带路径（如 /yc），
+  // new URL('/api/play/...', 'https://host/yc') 会把 /yc 丢掉。
+  const base = (getPlayBaseUrl() || window.location.origin).replace(/\/+$/, '');
+  return `${base}/${path.replace(/^\/+/, '')}`;
 }
 
 export function copyText(text: string): Promise<void> {
