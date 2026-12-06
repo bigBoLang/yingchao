@@ -139,7 +139,7 @@ export async function searchPansou(
       for (const link of result.links || []) {
         if (!link?.url) continue;
         const normalized = normalizeLink({
-          title: title || query.title,
+          title: cleanHtml(firstString(link.work_title, title)) || query.title,
           url: link.url,
           password: link.password,
           note: cleanHtml(firstString(result.content, link.note)).slice(0, 300),

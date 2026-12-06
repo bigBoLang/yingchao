@@ -200,7 +200,8 @@ export function titleMatchScore(query: string, title: string, year?: string): nu
   let score = 0;
   if (t.includes(q)) {
     // 片名命中，但如果是续集/番外篇就大幅降权；年份不符再补一刀。
-    score = isOtherPart(query, title) ? 0.25 : 1;
+    // 《百家讲坛》是跨年份持续更新的栏目，“第 N 季”不是另一部作品。
+    score = normalizeText(query) === '百家讲坛' ? 1 : isOtherPart(query, title) ? 0.25 : 1;
   } else {
     const tokens = (query || '')
       .split(/\s+/)

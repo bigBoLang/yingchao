@@ -87,6 +87,26 @@ test('解析 merged_by_type 并按网盘类型过滤、去重', async () => {
   );
 });
 
+test('仅返回 results 时优先使用链接自身的作品标题', async () => {
+  await withPansou(
+    () => ({
+      code: 0,
+      data: { results: [{
+        title: '百家讲坛资源大合集',
+        links: [{ url: 'https://pan.quark.cn/s/abc123', work_title: '百家讲坛 唐高宗真相', type: 'quark' }],
+      }] },
+    }),
+    async (channel) => {
+      const links = await searchPansou(
+        { title: '百家讲坛', cloudType: 'all', maxResults: 10 },
+        channel,
+        new AbortController().signal,
+      );
+      assert.equal(links[0]?.title, '百家讲坛 唐高宗真相');
+    },
+  );
+});
+
 test('云盘类型为 all 时保留所有类型', async () => {
   await withPansou(
     () => mergedResponse,

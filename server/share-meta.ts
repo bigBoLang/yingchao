@@ -1,6 +1,6 @@
 import { config } from './config.js';
 import { quarkFetch } from './direct-fetch.js';
-import { getQuarkShareToken, parseQuarkShare } from './quark.js';
+import { getQuarkCookie, getQuarkShareToken, parseQuarkShare } from './quark.js';
 
 // 只读的分享元数据：stoken + 文件列表 + 每个文件的 share_fid_token。
 // 这些接口是夸克分享的「客态」接口，不需要任何用户 Cookie / token，
@@ -40,11 +40,13 @@ interface QuarkListItem {
 const cache = new Map<string, { expires: number; meta: ShareMeta }>();
 
 function publicHeaders(): Record<string, string> {
+  const cookie = getQuarkCookie();
   return {
     'User-Agent': config.userAgent,
     Referer: 'https://pan.quark.cn/',
     Origin: 'https://pan.quark.cn',
     Accept: 'application/json, text/plain, */*',
+    ...(cookie ? { Cookie: cookie } : {}),
   };
 }
 
@@ -104,8 +106,8 @@ export async function resolveQuarkShareMeta(
   ];
   let visited = 0;
   let totalFiles = 0;
-  const maxDirs = 60;
-  const maxFiles = 600;
+  const maxDirs = 500;
+  const maxFiles = 5000;
 
   while (queue.length && visited < maxDirs && files.length < maxFiles) {
     const current = queue.shift()!;
