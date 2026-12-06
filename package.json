@@ -1,6 +1,6 @@
 {
   "name": "miyin",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "description": "觅影 · 豆瓣影视元数据 + 可插拔网盘资源检索",

@@ -20,10 +20,11 @@ jobs:
           - os: ubuntu-latest
             platform: linux
             arch: x64
-          - os: macos-13
+          # macos-13 / macos-14 已从 GitHub 镜像列表退役，任务会一直排队
+          - os: macos-15-intel
             platform: darwin
             arch: x64
-          - os: macos-14
+          - os: macos-15
             platform: darwin
             arch: arm64
           - os: windows-latest
