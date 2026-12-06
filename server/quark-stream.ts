@@ -15,6 +15,11 @@ const DEFAULT_CONCURRENCY = 4;
 const MIN_CONCURRENCY = 4;
 const MAX_CONCURRENCY = 32;
 const MAX_PER_LINK_CONCURRENCY = 4;
+// 单条 PC/TV 链各最多 4 路；两条线时总并发 6–8，按实时吞吐动态调整比例。
+const PRIMARY_MAX_CONCURRENCY = 4;
+const SECONDARY_MAX_CONCURRENCY = 4;        // TV 上限也开到 4，动态限制生效时才用足
+// 吞吐采样窗口：每隔这段时间重新评估 PC/TV 的速度并调整槽位配额。
+const THROUGHPUT_SAMPLE_MS = 5_000;
 const ADAPT_INTERVAL_MS = 400;
 // 预取缓冲的硬上限：不管开多少路，未消费的分片总字节数不超过这个值。
 // 默认 512MB（约 8MB/s 下 64 秒）；VPS 内存只有 1.8G、服务 MemoryMax=384M，
@@ -27,14 +32,8 @@ const FIRST_CHUNK_SIZE = 512 * 1024;
 // 首块只给「等到响应头」这么长时间：URL 失效时尽快换下一条入口，
 // 但响应头到了之后不限制 body 读取时间（客户端可能先缓冲再播）。
 const FIRST_HEADER_TIMEOUT_MS = 8000;
-// 连接健康检查：8 秒没收到任何字节直接换链；持续 6 秒仍低于阈值也换。
-// 「慢」只是换一条链重试，不能像硬错误那样把整条链冷却 60 秒——只有两条
-// 链时，冷却一条直接等于吞吐腰斩，播放就会卡一下。
+// 无字节到达才算连接空闲；PC 持续低速但仍在送数据时不强制换线。
 const IDLE_TIMEOUT_MS = 8000;
-const SLOW_CHECK_AFTER_MS = 6000;
-const SLOW_MIN_BPS = 0.35 * 1024 * 1024;
-const SLOW_RETRY_LIMIT = 1;
-const SLOW_COOLDOWN_MS = 10_000;
 const HARD_COOLDOWN_MS = 60_000;
 
 export interface QuarkRangeStream {
@@ -81,8 +80,6 @@ interface Block {
   done: boolean;
   error: unknown;
   active: boolean;
-  /** 因「连接过慢」主动换链的次数，防止在全局限速时反复重连。 */
-  slowRetries: number;
   waiters: Set<() => void>;
 }
 
@@ -116,14 +113,24 @@ export async function openQuarkRangeStream(
   // 主链 + 备用链：同一份文件的多个 CDN 入口。平时轮流分片叠加带宽；
   // 硬错误冷却 60s、单纯变慢只让路 10s，期间分片走健康链，避免坏链拖垮整条流。
   const urls = options.urls?.filter(Boolean).length ? options.urls.filter(Boolean) : [options.url];
-  // 单链并发上限 4：实测单链 4 路已吃满，8 路及以上只是排队。
-  // 总并发按「链数 × 4」算，两条链即 4/4 共 8 路；单链文件就 4 路。
+  // 仅记录主机名，不写带签名/票据的完整直链；PC/TV 按解析出的 CDN 域名标记。
+  const linkNames = urls.map((url) => {
+    try {
+      const host = new URL(url).hostname;
+      const kind = /(?:^|\.)dl-pc[^.]*\.drive\.quark\.cn$/i.test(host) ? 'pc' : 'tv/other';
+      return `${kind}:${host}`;
+    } catch {
+      return 'unknown';
+    }
+  });
+  // 单链最多 4 路；PC + TV 时以 4/2 的槽位比例调度，总数为 6 路。
+  // PC 保持已验证的有效上限，TV 仍可预取并在 PC 异常时接手。
   const maxLimit = Math.min(
     MAX_CONCURRENCY,
-    Math.max(MIN_CONCURRENCY, urls.length * MAX_PER_LINK_CONCURRENCY),
+    urls.length > 1
+      ? PRIMARY_MAX_CONCURRENCY + SECONDARY_MAX_CONCURRENCY
+      : Math.max(MIN_CONCURRENCY, urls.length * MAX_PER_LINK_CONCURRENCY),
   );
-  // 目标就是「每链 4 路」：不再因为偶发失败把总并发降下来，否则两条链
-  // 会掉到 2/2，播放中就会出现一次明显的补加载。
   const minLimit = maxLimit;
   // 显式 adaptive=false 时用固定并发（压测用，不受上限约束）。
   const fixedConcurrency = options.adaptive === false;
@@ -146,17 +153,53 @@ export async function openQuarkRangeStream(
   };
 
   let urlCursor = 0;
+  let firstUrlIndex: number;
   const linkCooldown = urls.map(() => 0);
+  const activeByLink = urls.map(() => 0);
+
+  const linkCapacity = (index: number): number => {
+    if (urls.length < 2) return MAX_PER_LINK_CONCURRENCY;
+    if (index === 0) return PRIMARY_MAX_CONCURRENCY;
+    // PC 冷却/失败时，TV 拿走全部可用槽位，让备用线完整接手。
+    if (linkCooldown[0] > Date.now() && index === 1) return SECONDARY_MAX_CONCURRENCY;
+    return linkCapacityCache[index];
+  };
 
   const pickPrimary = (): number => {
     const now = Date.now();
     const healthy = urls.map((_, i) => i).filter((i) => linkCooldown[i] <= now);
     const pool = healthy.length ? healthy : urls.map((_, i) => i);
-    return pool[urlCursor++ % pool.length];
+    const available = pool.filter((i) => activeByLink[i] < linkCapacity(i));
+    if (!available.length) return pool[urlCursor++ % pool.length];
+    // 先优先填 PC，PC 达到动态配额后，溢出的预取分给 TV。
+    const primary = available.find((i) => i === 0);
+    if (primary != null) return primary;
+    return available[urlCursor++ % available.length];
   };
 
-  // 每连接近期平均速度（字节/秒），由 adapt() 采样窗口更新。
+  // 每条入口最近的字节/秒，用于动态比例调度。
   let recentPerConnBps = 0;
+  const perLinkBps = urls.map(() => 0);
+  const linkWindowBytes = urls.map(() => 0);
+
+  // 按实时吞吐动态分配各入口槽位（总数 ≤ 8，单链 ≤ 4）。
+  const linkCapacityCache = urls.map(() => MAX_PER_LINK_CONCURRENCY);
+  let lastCapacityTs = 0;
+
+  const recomputeLinkCapacity = () => {
+    if (urls.length < 2) return;
+    const now = Date.now();
+    if (now - lastCapacityTs < THROUGHPUT_SAMPLE_MS) return;
+    lastCapacityTs = now;
+    const pc = perLinkBps[0] || 0;
+    const tv = perLinkBps[1] || 0;
+    const total = PRIMARY_MAX_CONCURRENCY + SECONDARY_MAX_CONCURRENCY;
+    const tvSlots =
+      pc + tv > 0 ? Math.round((total * tv) / (pc + tv)) : SECONDARY_MAX_CONCURRENCY;
+    const clampedTv = Math.min(Math.max(tvSlots, 1), SECONDARY_MAX_CONCURRENCY);
+    linkCapacityCache[0] = total - clampedTv;
+    linkCapacityCache[1] = clampedTv;
+  };
 
   async function fetchChunk(
     urlIndex: number,
@@ -207,21 +250,28 @@ export async function openQuarkRangeStream(
     // 首块可能拿到一条坏入口：轮流换链，短超时，别让起播卡死。
     let firstResponse: Response | null = null;
     const firstAttempts = Math.max(2, urls.length);
+    const streamId = Math.random().toString(36).slice(2, 10);
+    const diagnostics = urls.map(() => ({ bytes: 0, chunks: 0, retries: 0, elapsedMs: 0 }));
+    firstUrlIndex = pickPrimary();
     for (let attempt = 0; attempt < firstAttempts && !firstResponse; attempt++) {
       const headerController = new AbortController();
       const headerTimer = setTimeout(
         () => headerController.abort(new Error('首块连接超时')),
         FIRST_HEADER_TIMEOUT_MS,
       );
+      const firstUrlIndex = pickPrimary();
+      const firstAttemptAt = Date.now();
       try {
         firstResponse = await fetchChunk(
-          pickPrimary(),
+          firstUrlIndex,
           firstStart,
           firstEnd,
           undefined,
           headerController.signal,
         );
-      } catch {
+        console.info(`[stream] id=${streamId} first link=${linkNames[firstUrlIndex]} headerMs=${Date.now() - firstAttemptAt} concurrency=${limit} links=${urls.length}`);
+      } catch (error) {
+        console.warn(`[stream] id=${streamId} first link=${linkNames[firstUrlIndex]} attempt=${attempt + 1} headerMs=${Date.now() - firstAttemptAt} error=${(error as Error).message}`);
         if (controller.signal.aborted) break;
         await new Promise((resolve) => setTimeout(resolve, 120));
       } finally {
@@ -295,19 +345,23 @@ export async function openQuarkRangeStream(
       }
       if (elapsed > 0 && activeCount > 0) {
         recentPerConnBps = fetchedInWindow / elapsed / activeCount;
+        const windowMs = Math.max(now - sampleAt, 1);
+        for (let i = 0; i < urls.length; i++) {
+          perLinkBps[i] = (linkWindowBytes[i] / windowMs) * 1000;
+        }
+        recomputeLinkCapacity();
+        linkWindowBytes.fill(0);
       }
       fetchedInWindow = 0;
       sampleAt = now;
       failedChunks = 0;
     };
 
-    const slowThresholdBps = () =>
-      Math.max(SLOW_MIN_BPS, Math.min(recentPerConnBps * 0.3, 2 * 1024 * 1024));
-
     // 拉一个分片。失败时从已收字节处续传，绝不重复已喂出的数据。
     const pump = async (block: Block): Promise<void> => {
       block.active = true;
       activeCount++;
+      let assignedUrlIndex = -1;
       try {
         const attempts = Math.max(2, urls.length);
         let lastError: unknown;
@@ -316,6 +370,12 @@ export async function openQuarkRangeStream(
           if (block.received >= block.expected) break;
           const remaining = block.expected - block.received;
           const urlIndex = pickPrimary();
+          // 一个分片重试时才可能换线；整个分片生命周期只占一个入口槽位。
+          if (assignedUrlIndex !== urlIndex) {
+            if (assignedUrlIndex >= 0) activeByLink[assignedUrlIndex]--;
+            activeByLink[urlIndex]++;
+            assignedUrlIndex = urlIndex;
+          }
           const attemptStart = Date.now();
           const attemptBase = block.received;
           const attemptController = new AbortController();
@@ -350,28 +410,13 @@ export async function openQuarkRangeStream(
                 block.parts.push(value);
                 pendingBytes += value.length;
                 fetchedInWindow += value.length;
+                linkWindowBytes[urlIndex] += value.length;
                 // 按实际到达的字节回调，这样并发分片下网速统计也是连续的。
                 options.onBytes?.(value.length);
                 wake(block);
                 adapt();
-                // 慢路径：6 秒内明显低于其它连接的平均速度，换一条链重试。
-                if (
-                  urls.length > 1 &&
-                  block.slowRetries < SLOW_RETRY_LIMIT &&
-                  Date.now() - attemptStart >= SLOW_CHECK_AFTER_MS &&
-                  (block.received - attemptBase) / ((Date.now() - attemptStart) / 1000) <
-                    slowThresholdBps()
-                ) {
-                  block.slowRetries += 1;
-                  const now = Date.now();
-                  if (urls.some((_, i) => i !== urlIndex && linkCooldown[i] <= now)) {
-                    // 只是慢，不是坏：短暂让路即可，别把整条链冷却 60 秒。
-                    linkCooldown[urlIndex] = now + SLOW_COOLDOWN_MS;
-                  }
-                  const slowError = new Error('连接过慢，切换线路') as Error & { slow?: boolean };
-                  slowError.slow = true;
-                  throw slowError;
-                }
+                // 持续到达字节（即使平均速度偏低）不再强制换线；真正空闲由
+                // idleTimer 判定，防止 PC 与 TV 间反复取消和重连。
               }
             } finally {
               if (block.received < block.expected) {
@@ -381,21 +426,26 @@ export async function openQuarkRangeStream(
             if (block.received !== block.expected) {
               throw new Error('上游分段数据不完整');
             }
+            diagnostics[urlIndex].bytes += block.received - attemptBase;
+            diagnostics[urlIndex].chunks++;
+            diagnostics[urlIndex].elapsedMs += Date.now() - attemptStart;
             break;
           } catch (error) {
             lastError = error;
             // 客户端主动断开（快进/关播放器）时不刷错误日志，也不标记坏链。
             if (controller.signal.aborted) break;
-            const slow = (error as Error & { slow?: boolean }).slow === true;
-            // 慢链换线不算失败，不触发降档；只有真正的错误才长冷却。
-            if (!slow) failedChunks += 1;
+            diagnostics[urlIndex].bytes += block.received - attemptBase;
+            diagnostics[urlIndex].retries++;
+            diagnostics[urlIndex].elapsedMs += Date.now() - attemptStart;
+            // 真正的空闲/断流才算失败；持续送数据的慢连接不再频繁换线。
+            failedChunks += 1;
             console.error(
-              `[stream] 分片 ${block.start}+${block.received} 第 ${attempt + 1} 次尝试失败: ${(error as Error).message}`,
+              `[stream] id=${streamId} link=${linkNames[urlIndex]} concurrency=${limit} active=${activeCount} offset=${block.start}+${block.received} attempt=${attempt + 1} elapsedMs=${Date.now() - attemptStart} error=${(error as Error).message}`,
             );
             if (urls.length > 1) {
               const now = Date.now();
               if (urls.some((_, i) => i !== urlIndex && linkCooldown[i] <= now)) {
-                linkCooldown[urlIndex] = now + (slow ? SLOW_COOLDOWN_MS : HARD_COOLDOWN_MS);
+                linkCooldown[urlIndex] = now + HARD_COOLDOWN_MS;
               }
             }
             if (block.received >= block.expected) break;
@@ -408,6 +458,7 @@ export async function openQuarkRangeStream(
           block.error = lastError ?? new Error('上游分段拉流失败');
         }
       } finally {
+        if (assignedUrlIndex >= 0) activeByLink[assignedUrlIndex]--;
         block.active = false;
         activeCount--;
         block.done = true;
@@ -429,7 +480,6 @@ export async function openQuarkRangeStream(
         done: false,
         error: null,
         active: false,
-        slowRetries: 0,
         waiters: new Set(),
       };
       pending.set(start, block);
@@ -493,6 +543,7 @@ export async function openQuarkRangeStream(
           if (!value || !value.length) continue;
           firstReceived += value.length;
           fetchedInWindow += value.length;
+          linkWindowBytes[firstUrlIndex] += value.length;
           options.onBytes?.(value.length);
           yield value;
         }
@@ -512,6 +563,7 @@ export async function openQuarkRangeStream(
       } finally {
         cleanup();
         controller.abort();
+        console.info(`[stream] id=${streamId} summary concurrency=${limit} ${diagnostics.map((d, i) => `${linkNames[i]} bytes=${d.bytes} chunks=${d.chunks} retries=${d.retries} elapsedMs=${d.elapsedMs}`).join(' | ')}`);
       }
     }
 
