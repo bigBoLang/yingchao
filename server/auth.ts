@@ -44,7 +44,7 @@ export function registerAuth(app: FastifyInstance): void {
       if (safeEqual(user, config.authUser) && safeEqual(pass, config.authPass)) return;
     }
 
-    reply.code(401).header('WWW-Authenticate', 'Basic realm="CineNest", charset="UTF-8"');
+    reply.code(401).header('WWW-Authenticate', 'Basic realm="Miyin", charset="UTF-8"');
     return reply.send({ error: '需要登录后才能访问' });
   });
 }

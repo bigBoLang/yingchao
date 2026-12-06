@@ -42,7 +42,7 @@ jobs:
       - run: node scripts/package.mjs
       - uses: actions/upload-artifact@v4
         with:
-          name: yingchao-${{ matrix.platform }}-${{ matrix.arch }}
+          name: miyin-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
             release/*.tar.gz
             release/*.zip

@@ -6,14 +6,14 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { config } from './config.js';
 import { isProxyReachable } from './direct-fetch.js';
 
-// 影巢只负责元数据与播放，资源检索依赖本机的 PanSou。
+// 觅影只负责元数据与播放，资源检索依赖本机的 PanSou。
 // 以前 PanSou 需要单独手动启动，忘记开就会出现「渠道 fetch failed」；
-// 这里在影巢启动时自动把它拉起来，退出时一起关掉。
+// 这里在觅影启动时自动把它拉起来，退出时一起关掉。
 //
 // 查找顺序：
 //   1. PANSOU_BIN 指定的路径
 //   2. 程序目录下的 pansou/pansou（绿色包）
-//   3. macOS 的 ~/Library/Application Support/yingchao/pansou/pansou
+//   3. macOS 的 ~/Library/Application Support/miyin/pansou/pansou
 //   4. 数据目录下的 pansou/pansou
 const START_WAIT_MS = 15_000;
 const MAX_RESTARTS = 3;
@@ -79,6 +79,9 @@ function findPansouBinary(): string | null {
   const candidates = [
     config.pansouBin,
     path.join(config.root, 'pansou', exe),
+    process.platform === 'darwin'
+      ? path.join(os.homedir(), 'Library', 'Application Support', 'miyin', 'pansou', exe)
+      : '',
     process.platform === 'darwin'
       ? path.join(os.homedir(), 'Library', 'Application Support', 'yingchao', 'pansou', exe)
       : '',

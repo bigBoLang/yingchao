@@ -3,9 +3,9 @@ import type { CloudType } from './types.js';
 /**
  * 网盘播放能力。
  *
- * - direct：分享链接无需登录即可解析出视频直链，影巢内直接播放。
- * - login：需要在影巢里先登录/配置账号（Cookie、扫码），否则只能复制链接。
- * - none：暂不支持在影巢内播放，只能在对应网盘客户端打开。
+ * - direct：分享链接无需登录即可解析出视频直链，觅影内直接播放。
+ * - login：需要在觅影里先登录/配置账号（Cookie、扫码），否则只能复制链接。
+ * - none：暂不支持在觅影内播放，只能在对应网盘客户端打开。
  */
 export type PlaybackMode = 'direct' | 'login' | 'none';
 
@@ -49,7 +49,7 @@ const CAPABILITIES: CloudCapability[] = [
     mode: 'none',
     playable: false,
     requiresLogin: true,
-    note: '暂不支持在影巢内播放，请复制链接到百度网盘 App。',
+    note: '暂不支持在觅影内播放，请复制链接到百度网盘 App。',
   },
   {
     cloudType: 'aliyun',
@@ -57,7 +57,7 @@ const CAPABILITIES: CloudCapability[] = [
     mode: 'none',
     playable: false,
     requiresLogin: true,
-    note: '暂不支持在影巢内播放，请复制链接到阿里云盘 App。',
+    note: '暂不支持在觅影内播放，请复制链接到阿里云盘 App。',
   },
   {
     cloudType: 'uc',
@@ -65,7 +65,7 @@ const CAPABILITIES: CloudCapability[] = [
     mode: 'none',
     playable: false,
     requiresLogin: true,
-    note: '暂不支持在影巢内播放，请复制链接到 UC 网盘 App。',
+    note: '暂不支持在觅影内播放，请复制链接到 UC 网盘 App。',
   },
   {
     cloudType: 'xunlei',
@@ -73,7 +73,7 @@ const CAPABILITIES: CloudCapability[] = [
     mode: 'none',
     playable: false,
     requiresLogin: true,
-    note: '暂不支持在影巢内播放，请复制链接到迅雷 App。',
+    note: '暂不支持在觅影内播放，请复制链接到迅雷 App。',
   },
   {
     cloudType: '123',
@@ -89,7 +89,7 @@ const CAPABILITIES: CloudCapability[] = [
     mode: 'none',
     playable: false,
     requiresLogin: true,
-    note: '暂不支持在影巢内播放，请复制链接到 115 App。',
+    note: '暂不支持在觅影内播放，请复制链接到 115 App。',
   },
   {
     cloudType: 'tianyi',
@@ -97,7 +97,7 @@ const CAPABILITIES: CloudCapability[] = [
     mode: 'none',
     playable: false,
     requiresLogin: true,
-    note: '暂不支持在影巢内播放，请复制链接到天翼云盘 App。',
+    note: '暂不支持在觅影内播放，请复制链接到天翼云盘 App。',
   },
   {
     cloudType: 'pikpak',
@@ -105,7 +105,7 @@ const CAPABILITIES: CloudCapability[] = [
     mode: 'none',
     playable: false,
     requiresLogin: true,
-    note: '暂不支持在影巢内播放。',
+    note: '暂不支持在觅影内播放。',
   },
   {
     cloudType: 'guangya',
@@ -113,7 +113,7 @@ const CAPABILITIES: CloudCapability[] = [
     mode: 'none',
     playable: false,
     requiresLogin: true,
-    note: '暂不支持在影巢内播放。',
+    note: '暂不支持在觅影内播放。',
   },
   {
     cloudType: 'magnet',
@@ -139,7 +139,7 @@ const BY_CLOUD = new Map<CloudType, CloudCapability>(
 
 export const CLOUD_CAPABILITIES = CAPABILITIES;
 
-/** 可以在影巢里播放的网盘类型（含需要登录的）。 */
+/** 可以在觅影里播放的网盘类型（含需要登录的）。 */
 export const PLAYABLE_CLOUD_TYPES: CloudType[] = CAPABILITIES.filter(
   (item) => item.playable,
 ).map((item) => item.cloudType);

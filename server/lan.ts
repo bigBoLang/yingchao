@@ -158,7 +158,7 @@ export async function lanRedirectUrl(request: LanRequest): Promise<string | null
     return null;
   }
   if (parsed.searchParams.get('lan') === '0') return null;
-  if (request.cookies?.yingchao_lan === 'off') return null;
+  if (request.cookies?.miyin_lan === 'off' || request.cookies?.yingchao_lan === 'off') return null;
 
   // 没有 Cloudflare 头说明不是从隧道域名进来的，不需要跳转。
   if (!headerValue(request.headers['cf-connecting-ip'])) return null;

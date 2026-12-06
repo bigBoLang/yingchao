@@ -11,19 +11,29 @@
  */
 import path from 'node:path';
 import os from 'node:os';
+import fs from 'node:fs';
 import Database from 'better-sqlite3';
 import { titleMatchScore } from '../server/channels/shared.js';
 
+const newDbPath = path.join(
+  os.homedir(),
+  'Library',
+  'Application Support',
+  'miyin',
+  'data',
+  'miyin.db',
+);
+const legacyDbPath = path.join(
+  os.homedir(),
+  'Library',
+  'Application Support',
+  'yingchao',
+  'data',
+  'yingchao.db',
+);
 const dbPath =
   process.argv[2] ||
-  path.join(
-    os.homedir(),
-    'Library',
-    'Application Support',
-    'yingchao',
-    'data',
-    'yingchao.db',
-  );
+  (fs.existsSync(newDbPath) || !fs.existsSync(legacyDbPath) ? newDbPath : legacyDbPath);
 
 const db = new Database(dbPath);
 

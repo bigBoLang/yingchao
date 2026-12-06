@@ -10,7 +10,7 @@ export function Footer() {
             <Clapperboard size={18} />
           </span>
           <div>
-            <strong>影巢 CineNest</strong>
+            <strong>觅影 Miyin</strong>
             <p>豆瓣元数据 + 可插拔网盘检索。资源链接均来自公开搜索结果，本站不存储任何视频文件。</p>
           </div>
         </div>

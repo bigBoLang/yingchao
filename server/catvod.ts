@@ -6,7 +6,7 @@ import { config } from './config.js';
  *
  * 部分播放器（新版猫影视 / 影视仓等）只支持 .js 订阅，不支持 TVBox JSON 配置。
  * 本端点按请求来源动态生成 index.js：订阅地址里的 Host 会被注入到 js 的 BASE
- * 常量，js 内所有分类/详情/搜索请求都打到影巢自己的 /tvbox/vod 接口，
+ * 常量，js 内所有分类/详情/搜索请求都打到觅影自己的 /tvbox/vod 接口，
  * 并把苹果CMS 返回结构原样透传给 CatVod（字段名天然兼容）。
  *
  * 端点：
@@ -130,12 +130,12 @@ async function search(wd, quick) {
 }
 
 function play(flag, id, flags) {
-  // id 已是影巢 /api/play/ 的完整代理地址，直接交给播放器。
+  // id 已是觅影 /api/play/ 的完整代理地址，直接交给播放器。
   // 同时给出 url 与 playUrl 两种字段名，兼容不同壳子的取值约定。
   return { parse: 0, jx: 0, url: id, playUrl: id, header: {} };
 }
 
-const rule = { title: '影巢', home: home, homeVod: homeVod, category: category, detail: detail, search: search, play: play };
+const rule = { title: '觅影', home: home, homeVod: homeVod, category: category, detail: detail, search: search, play: play };
 
 // 同时兼容三种导出约定，覆盖主流播放器：
 //  - CatVodOpen / 影视仓：export default

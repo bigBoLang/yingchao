@@ -219,9 +219,11 @@ async function fetchShareDetail(
   return items.slice(0, maxItems);
 }
 
-// 转存目录名可用环境变量覆盖：同一账号跑多个影巢实例时，各用各的目录，
+// 转存目录名可用环境变量覆盖：同一账号跑多个觅影实例时，各用各的目录，
 // 避免一个实例清理缓存时把另一个实例正在播的文件删掉。
-const QUARK_SAVE_FOLDER = process.env.QUARK_SAVE_FOLDER || '影巢播放缓存';
+const QUARK_SAVE_FOLDER = process.env.QUARK_SAVE_FOLDER || '觅影播放缓存';
+// 改名前的转存目录：新目录不存在时继续复用，避免旧缓存变成孤儿。
+const QUARK_SAVE_FOLDER_LEGACY = '影巢播放缓存';
 const QUARK_ELECTRON_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.56 Chrome/100.0.4896.160 Electron/18.3.5.12-a038f7b798 Safari/537.36 Channel/pckk_other_ch';
 
@@ -262,7 +264,9 @@ async function listDriveFolder(pdirFid: string, cookie: string): Promise<QuarkDr
 
 async function ensureSaveFolder(cookie: string): Promise<string> {
   const items = await listDriveFolder('0', cookie);
-  const existing = items.find((item) => item.dir && item.file_name === QUARK_SAVE_FOLDER);
+  const existing =
+    items.find((item) => item.dir && item.file_name === QUARK_SAVE_FOLDER) ||
+    items.find((item) => item.dir && item.file_name === QUARK_SAVE_FOLDER_LEGACY);
   if (existing?.fid) return String(existing.fid);
 
   const response = await fetch(`${QUARK_API}/file?pr=ucpro&fr=pc&uc_param_str=`, {
@@ -285,7 +289,9 @@ async function ensureSaveFolder(cookie: string): Promise<string> {
 
   // 并发创建或重名时重新查一次
   const again = await listDriveFolder('0', cookie);
-  const folder = again.find((item) => item.dir && item.file_name === QUARK_SAVE_FOLDER);
+  const folder =
+    again.find((item) => item.dir && item.file_name === QUARK_SAVE_FOLDER) ||
+    again.find((item) => item.dir && item.file_name === QUARK_SAVE_FOLDER_LEGACY);
   if (folder?.fid) return String(folder.fid);
   throw new Error(body.message || '无法创建夸克转存目录');
 }
@@ -379,7 +385,7 @@ function activePlaybackFids(): Set<string> {
 
 /**
  * 转存前检查网盘剩余空间：占用超过阈值（默认 70%）时，
- * 只清理《影巢播放缓存》目录里最早转存的旧文件，用户自己原有目录和文件一律不碰。
+ * 只清理《觅影播放缓存》目录里最早转存的旧文件，用户自己原有目录和文件一律不碰。
  */
 export async function ensureQuarkSpace(
   neededBytes: number,

@@ -63,7 +63,7 @@ const CHANNEL_TYPE_LABELS: Record<ChannelType, string> = {
   panws: '盘万搜',
 };
 
-// /api/config 还没返回时的兜底：只列影巢确实能直接播放的网盘。
+// /api/config 还没返回时的兜底：只列觅影确实能直接播放的网盘。
 const FALLBACK_CAPABILITIES: CloudCapability[] = [
   {
     cloudType: 'mobile',
@@ -566,7 +566,7 @@ export function SettingsPage() {
           <div className="settings-note">
             <Info size={16} />
             <p>
-              PanSou 默认由影巢自动拉起并监听 <code>http://localhost:8888</code>。竹云盘搜、L9、小云搜索、
+              PanSou 默认由觅影自动拉起并监听 <code>http://localhost:8888</code>。竹云盘搜、L9、小云搜索、
               盘万搜和 QuarkPanSo 都是公共节点，可能限流或触发人机校验，建议保留多个渠道互为备用。
               Telegram 频道需要代理才能访问 t.me；腾讯 QQ 频道需先在 PanSou 的 QQPD 管理页扫码登录。
             </p>
@@ -679,7 +679,7 @@ export function SettingsPage() {
                 <p className="settings-hint">
                   已用 {space.space.usedText} / {space.space.totalText}（{space.space.percent}%），
                   剩余 {space.space.freeText}。占用超过 {Math.round(space.threshold * 100)}% 时，
-                  转存前会自动清理《影巢播放缓存》目录里的旧文件，你自己的目录不会被改动。
+                  转存前会自动清理《觅影播放缓存》目录里的旧文件，你自己的目录不会被改动。
                 </p>
               </>
             ) : (
@@ -1184,7 +1184,7 @@ export function SettingsPage() {
             </div>
             <p className="form-note">
               支持分类浏览（正在热映、Top250、热门剧集等）、搜索与详情播放。夸克资源会自动「转存 → 直链 → 本机代理」，
-              移动云盘自动解析 HLS。播放流量会经过影巢所在机器，建议电视端与影巢在同一局域网，或部署在可直连的机器上。
+              移动云盘自动解析 HLS。播放流量会经过觅影所在机器，建议电视端与觅影在同一局域网，或部署在可直连的机器上。
             </p>
           </div>
           ) : null}
@@ -1285,7 +1285,7 @@ export function SettingsPage() {
           <div className="settings-section-head">
             <div>
               <span className="eyebrow">ABOUT</span>
-              <h2>影巢 CineNest</h2>
+              <h2>觅影 Miyin</h2>
               <p>一个把豆瓣影视元数据、网盘资源检索和本地缓存串起来的小站。</p>
             </div>
           </div>

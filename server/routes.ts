@@ -390,7 +390,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/health', async () => ({
     ok: true,
-    name: '影巢',
+    name: '觅影',
     version: config.version,
     time: now(),
   }));
@@ -446,7 +446,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     };
   });
 
-  // 手动触发一次空间整理（只清理《影巢播放缓存》目录里的旧文件）
+  // 手动触发一次空间整理（只清理《觅影播放缓存》目录里的旧文件）
   app.post('/api/quark/space/clean', async (_request, reply) => {    if (!getQuarkCookie()) {
       reply.code(400);
       return { error: '还没有配置夸克 Cookie' };
@@ -1225,7 +1225,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     },
   });
 
-  // 把某个文件导入成 .strm，写进媒体库目录（默认 ~/Movies/CineNest）。
+  // 把某个文件导入成 .strm，写进媒体库目录（默认 ~/Movies/Miyin）。
   /** 从文件名里解析「第 N 季 + 第 M 集」，返回 season/episode；没有则 null。 */
   function parseSeasonEpisode(name: string): { season: number; episode: number } | null {
     const s = name;
@@ -1257,9 +1257,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       });
       const list = (await libs.json()) as Array<{ Name?: string; ItemId?: string }>;
       const want = config.embyLibraryName.trim();
-      const lib =
-        list.find((item) => item.Name === want) ||
-        list.find((item) => (item.Name || '').trim().toLowerCase() === want.toLowerCase());
+      const findLib = (name: string) =>
+        list.find((item) => item.Name === name) ||
+        list.find((item) => (item.Name || '').trim().toLowerCase() === name.toLowerCase());
+      // 改名前的媒体库名仍可用，老媒体库不用手动改。
+      let lib = findLib(want);
+      if (!lib && want === '觅影') lib = findLib('影巢');
       if (!lib?.ItemId) return false;
       await undiciFetch(`${base}/Items/${lib.ItemId}/Refresh?api_key=${config.embyToken}`, {
         method: 'POST',
@@ -1684,7 +1687,7 @@ ${uniqueid}
     }
 
     return {
-      name: '影巢',
+      name: '觅影',
       version: config.version,
       webClientMode: config.webClientMode,
       hasQuarkCookie: Boolean(getQuarkCookie()),
@@ -1918,7 +1921,7 @@ ${uniqueid}
         if (mightBePlaylist) {
           const text = await upstream.text();
           if (text.trimStart().startsWith('#EXTM3U')) {
-            // HLS 分片、密钥和子播放列表都换成短期本机代理地址，浏览器只和影巢通信。
+            // HLS 分片、密钥和子播放列表都换成短期本机代理地址，浏览器只和觅影通信。
             const protocol = String(request.headers['x-forwarded-proto'] || 'http');
             const externalBase = `${protocol}://${request.headers.host || ''}`;
             return reply

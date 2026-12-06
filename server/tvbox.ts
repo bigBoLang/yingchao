@@ -34,7 +34,7 @@ import type { Resource, Subject } from './types.js';
  *   GET /tvbox/vod?ac=detail&wd=<关键词>        → 搜索
  *   GET /tvbox/vod?ac=detail&ids=<条目id>       → 详情（含播放地址）
  *
- * 播放地址统一使用影巢本机的 /api/play/:token 代理直链，
+ * 播放地址统一使用觅影本机的 /api/play/:token 代理直链，
  * 夸克走“转存 → 直链 → 代理”，移动云盘走 HLS/直链代理，均可直接播。
  */
 
@@ -93,7 +93,7 @@ function ratingText(subject: Subject): string {
   return parts.join(' · ');
 }
 
-/** 把影巢条目转成 TVBox 列表条目（苹果CMS 字段名）。 */
+/** 把觅影条目转成 TVBox 列表条目（苹果CMS 字段名）。 */
 function toVodItem(subject: Subject, base: string, typeName = ''): Record<string, unknown> {
   return {
     vod_id: subject.id,
@@ -117,7 +117,7 @@ function toVodDetail(subject: Subject, base: string, playUrl: string): Record<st
     vod_area: subject.countries.join(','),
     vod_lang: subject.countries.join(','),
     vod_content: subject.intro,
-    vod_play_from: '影巢',
+    vod_play_from: '觅影',
     vod_play_url: playUrl,
   };
 }
@@ -338,8 +338,8 @@ export async function registerTvboxRoutes(app: FastifyInstance): Promise<void> {
     return {
       sites: [
         {
-          key: 'yingchao',
-          name: '影巢',
+          key: 'miyin',
+          name: '觅影',
           api: `${base}/tvbox/vod`,
           type: 0,
           searchable: 1,

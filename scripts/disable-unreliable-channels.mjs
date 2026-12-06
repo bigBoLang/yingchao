@@ -6,9 +6,12 @@
 
 import Database from 'better-sqlite3';
 import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
 
-const dbPath = resolve(process.cwd(), 'data/yingchao.db');
-const db = new Database(dbPath);
+const dbPath = resolve(process.cwd(), 'data/miyin.db');
+const legacyDbPath = resolve(process.cwd(), 'data/yingchao.db');
+const actualDbPath = existsSync(dbPath) || !existsSync(legacyDbPath) ? dbPath : legacyDbPath;
+const db = new Database(actualDbPath);
 
 const unreliableChannels = [
   'zhuyun-default',      // 竹云盘搜 - SafeLine 人机校验

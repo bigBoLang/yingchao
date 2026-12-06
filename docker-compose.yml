@@ -1,7 +1,8 @@
 services:
-  yingchao:
+  miyin:
+    # 镜像名跟随 GitHub 仓库；仓库改名后再换地址
     image: ghcr.io/bigbolang/yingchao:latest
-    container_name: yingchao
+    container_name: miyin
     ports:
       - "8787:8787"
     env_file:

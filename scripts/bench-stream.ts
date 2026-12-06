@@ -1,8 +1,13 @@
-// 压测影巢流式引擎：对比 PC 单路 vs PC+TV 叠路、不同分片/并发。
+// 压测觅影流式引擎：对比 PC 单路 vs PC+TV 叠路、不同分片/并发。
 // 用法: DATA_DIR=/tmp/yc-bench/data MB=60 npx tsx scripts/bench-stream.ts <fid>
 // 只在运行时用 getQuarkCookie() 读取 cookie，源码不含任何密钥；只打印吞吐与主机名。
+import fs from 'node:fs';
+
+const newDataDir = `${process.env.HOME}/Library/Application Support/miyin/data`;
+const legacyDataDir = `${process.env.HOME}/Library/Application Support/yingchao/data`;
 process.env.DATA_DIR =
-  process.env.DATA_DIR || `${process.env.HOME}/Library/Application Support/yingchao/data`;
+  process.env.DATA_DIR ||
+  (!fs.existsSync(newDataDir) && fs.existsSync(legacyDataDir) ? legacyDataDir : newDataDir);
 
 const fid = process.argv[2];
 const MB = Number(process.env.MB || 60);

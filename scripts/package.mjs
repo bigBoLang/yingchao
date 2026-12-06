@@ -1,7 +1,7 @@
 /**
  * 把构建产物打包成可直接运行的绿色包。
  * 用法：npm run build && npm prune --omit=dev && node scripts/package.mjs
- * 产物：release/yingchao-<platform>-<arch>.tar.gz（Windows 为 .zip）
+ * 产物：release/miyin-<platform>-<arch>.tar.gz（Windows 为 .zip）
  *
  * 注意：better-sqlite3 是原生模块，必须在目标平台上构建/安装，
  * 因此不能在一台机器上交叉产出其它平台的包，需要在对应平台各跑一次。
@@ -13,7 +13,7 @@ import path from 'node:path';
 const root = process.cwd();
 const platform = process.platform;
 const arch = process.arch;
-const name = `yingchao-${platform}-${arch}`;
+const name = `miyin-${platform}-${arch}`;
 const releaseDir = path.join(root, 'release');
 const stageDir = path.join(releaseDir, '.stage');
 const target = path.join(stageDir, name);

@@ -2,7 +2,7 @@ import { sha256 } from 'js-sha256';
 import type { QuarkFile, Resource } from '../types';
 
 // 浏览器直连夸克开放接口。所有请求都带 x-pan 签名头，token 只存在 localStorage，
-// 不会发给影巢服务端（除了 TV 换 token 的最后一步无状态转发）。
+// 不会发给觅影服务端（除了 TV 换 token 的最后一步无状态转发）。
 
 declare const __QUARK_TV_SIGN_KEY__: string;
 
@@ -15,13 +15,16 @@ const TV_SIGN_KEY = typeof __QUARK_TV_SIGN_KEY__ === 'string' ? __QUARK_TV_SIGN_
 const TV_APP_VER = '1.8.2.2';
 
 const LS = {
-  pc: 'yingchao.quark.pc.v1',
-  tv: 'yingchao.quark.tv.v1',
-  agent: 'yingchao.quark.agent.v1',
-  pcDevice: 'yingchao.quark.pc-device.v1',
-  tvDevice: 'yingchao.quark.tv-device.v1',
-  saved: 'yingchao.quark.saved.v1',
+  pc: 'miyin.quark.pc.v1',
+  tv: 'miyin.quark.tv.v1',
+  agent: 'miyin.quark.agent.v1',
+  pcDevice: 'miyin.quark.pc-device.v1',
+  tvDevice: 'miyin.quark.tv-device.v1',
+  saved: 'miyin.quark.saved.v1',
 };
+
+const LS_PREFIX = 'miyin.quark.';
+const LEGACY_LS_PREFIX = 'yingchao.quark.';
 
 export type QuarkQuality = 'low' | 'normal' | 'high' | 'super' | '2k' | '4k';
 export const QUARK_QUALITIES: Array<{ value: QuarkQuality; label: string }> = [
@@ -107,6 +110,24 @@ function writeJson(key: string, value: unknown): void {
   }
 }
 
+// 项目改名后，把旧的 yingchao.quark.* 键迁到新前缀，保留登录状态。
+let legacyStorageMigrated = false;
+function migrateLegacyStorage(): void {
+  if (legacyStorageMigrated || typeof localStorage === 'undefined') return;
+  legacyStorageMigrated = true;
+  for (const key of Object.values(LS)) {
+    if (!key.startsWith(LS_PREFIX)) continue;
+    try {
+      if (localStorage.getItem(key) != null) continue;
+      const value = localStorage.getItem(LEGACY_LS_PREFIX + key.slice(LS_PREFIX.length));
+      if (value != null) localStorage.setItem(key, value);
+    } catch {
+      // 隐私模式下忽略
+    }
+  }
+}
+migrateLegacyStorage();
+
 function readTokens(key: string): QuarkTokens | null {
   const value = readJson<QuarkTokens | null>(key, null);
   if (!value || typeof value.accessToken !== 'string' || !value.accessToken) return null;
@@ -161,8 +182,8 @@ function getAgentInfo(): AgentInfo {
   if (saved?.clientDeviceId) return saved;
   const info: AgentInfo = {
     clientDeviceId: getPcDeviceId(),
-    deviceName: '影巢网页版',
-    agentId: 'yingchao-web',
+    deviceName: '觅影网页版',
+    agentId: 'miyin-web',
     workDir: '/',
   };
   writeJson(LS.agent, info);
@@ -183,7 +204,11 @@ export function subscribeQuarkAccount(listener: () => void): () => void {
   if (!storageBound && typeof window !== 'undefined') {
     storageBound = true;
     window.addEventListener('storage', (event) => {
-      if (!event.key || !event.key.startsWith('yingchao.quark.')) return;
+      if (
+        !event.key ||
+        !(event.key.startsWith(LS_PREFIX) || event.key.startsWith(LEGACY_LS_PREFIX))
+      )
+        return;
       emit();
     });
   }
@@ -401,7 +426,7 @@ function pcDeviceParams(deviceId: string): Record<string, string> {
     device_id: deviceId || getPcDeviceId(),
     device_brand: 'Xiaomi',
     platform: 'pc',
-    device_name: '影巢网页版',
+    device_name: '觅影网页版',
     device_model: 'Web',
     build_device: 'Web',
     build_product: 'Web',

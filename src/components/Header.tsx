@@ -44,13 +44,13 @@ export function Header() {
   return (
     <header className="site-header">
       <div className="container header-inner">
-        <Link to="/" className="brand" aria-label="影巢首页">
+        <Link to="/" className="brand" aria-label="觅影首页">
           <span className="brand-mark">
             <Clapperboard size={21} />
           </span>
           <span className="brand-text">
-            <strong>影巢</strong>
-            <em>CINENEST</em>
+            <strong>觅影</strong>
+            <em>MIYIN</em>
           </span>
         </Link>
 

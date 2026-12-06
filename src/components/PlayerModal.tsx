@@ -334,7 +334,7 @@ export function PlayerModal({
           <div className="player-footer">
             <span>
               <Cloud size={14} />
-              播放流直接来自夸克 CDN，不经过影巢服务端
+              播放流直接来自夸克 CDN，不经过觅影服务端
             </span>
             {resource.password ? (
               <span className="password-chip">提取码 {resource.password}</span>

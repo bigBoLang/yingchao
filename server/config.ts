@@ -21,6 +21,11 @@ const dataDir = process.env.DATA_DIR
 
 fs.mkdirSync(dataDir, { recursive: true });
 
+// 项目从「影巢」改名为「觅影」：旧数据文件/媒体目录继续沿用，避免丢播放记录。
+function legacyFirst(nextPath: string, legacyPath: string): string {
+  return !fs.existsSync(nextPath) && fs.existsSync(legacyPath) ? legacyPath : nextPath;
+}
+
 // 版本号统一从 package.json 读取，避免发版时多处手改
 const pkg = JSON.parse(
   fs.readFileSync(path.join(root, 'package.json'), 'utf8'),
@@ -39,9 +44,9 @@ export const config = {
   dataDir,
   dbPath: process.env.DB_PATH
     ? path.resolve(process.env.DB_PATH)
-    : path.join(dataDir, 'yingchao.db'),
+    : legacyFirst(path.join(dataDir, 'miyin.db'), path.join(dataDir, 'yingchao.db')),
   pansouBaseUrl: (process.env.PANSOU_BASE_URL || 'http://localhost:8888').replace(/\/$/, ''),
-  // 启动影巢时自动拉起本机 PanSou（仅当 PanSou 地址指向本机时生效）。
+  // 启动觅影时自动拉起本机 PanSou（仅当 PanSou 地址指向本机时生效）。
   pansouAutostart: process.env.PANSOU_AUTOSTART !== 'false',
   pansouBin: process.env.PANSOU_BIN || '',
   zhuyunBaseUrl: (process.env.ZHUYUN_BASE_URL || 'https://pan.zhuyunso.top').replace(/\/$/, ''),
@@ -89,13 +94,13 @@ export const config = {
   historyRefreshLimit: Number(process.env.HISTORY_REFRESH_LIMIT || 8),
   // 速度探针间隔（小时）：定期实测夸克 CDN 速度并落库，便于对比掉速。
   speedProbeHours: Number(process.env.SPEED_PROBE_HOURS || 1),
-  // 夸克网盘占用达到阈值后，只清理《影巢播放缓存》目录里的旧文件
+  // 夸克网盘占用达到阈值后，只清理《觅影播放缓存》目录里的旧文件
   quarkSpaceThreshold: Number(process.env.QUARK_SPACE_THRESHOLD || 0.7),
   quarkSpaceTarget: Number(process.env.QUARK_SPACE_TARGET || 0.6),
   nodeEnv: process.env.NODE_ENV || 'development',
   // 播放代理模式：'tunnel'=走 Cloudflare Tunnel 域名，'direct'=直连 IP
   playProxyMode: (process.env.PLAY_PROXY_MODE as 'tunnel' | 'direct') || 'tunnel',
-  // 直连模式下的公网/IP 地址（不含协议和端口，如 192.168.1.100 或 yingchao.example.com）
+  // 直连模式下的公网/IP 地址（不含协议和端口，如 192.168.1.100 或 miyin.example.com）
   publicIp: process.env.PUBLIC_IP || '',
   // 可选：显式指定播放地址前缀（含协议、端口、路径）。
   // 页面走 Cloudflare Tunnel、但视频需要绕过隧道直连时很有用，例如
@@ -106,14 +111,19 @@ export const config = {
   // 有多块网卡时可手动指定局域网地址，不填则自动选择 en0 / 192.168.x
   lanIp: process.env.LAN_IP || '',
   // Emby 媒体库目录：导入 .strm 时写到这里
-  strmDir: process.env.STRM_DIR || path.join(os.homedir(), 'Movies', 'CineNest'),
+  strmDir:
+    process.env.STRM_DIR ||
+    legacyFirst(
+      path.join(os.homedir(), 'Movies', 'Miyin'),
+      path.join(os.homedir(), 'Movies', 'CineNest'),
+    ),
   // Emby 服务地址 + token：导入后自动触发该媒体库刷新，让客户端（爆米花等）立刻可见
   embyUrl: process.env.EMBY_URL || '',
   embyToken: process.env.EMBY_TOKEN || '',
-  embyLibraryName: process.env.EMBY_LIBRARY_NAME || '影巢',
+  embyLibraryName: process.env.EMBY_LIBRARY_NAME || '觅影',
   // Emby 默认用自签证书，Node 的 fetch 会直接拒绝；本地访问时默认放行（EMBY_INSECURE=0 可关闭）
   embyInsecure: process.env.EMBY_INSECURE !== '0',
-  // 导入 .strm 时写入的对外地址（如 https://yingchao.example.com）；不填则按浏览器访问地址推断
+  // 导入 .strm 时写入的对外地址（如 https://miyin.example.com）；不填则按浏览器访问地址推断
   strmBaseUrl: process.env.STRM_BASE_URL || '',
   userAgent:
     process.env.USER_AGENT ||

@@ -1,13 +1,13 @@
-# 影巢 CineNest
+# 觅影 Miyin
 
 > 豆瓣发现 → 全网盘搜索 → 夸克播放 → Emby / 爆米花入库 → 自动双语字幕
 
 ![首页](docs/screenshots/home.png)
 
-影巢不囤片、不做下载器。它把「想看的片子」和「网盘里现成的资源」接起来，
+觅影不囤片、不做下载器。它把「想看的片子」和「网盘里现成的资源」接起来，
 一条链路完成发现、检索、播放和入库。
 
-## 为什么用影巢
+## 为什么用觅影
 
 - **搜得到**：聚合 PanSou、竹云盘搜、L9、小云搜索、盘万搜、QuarkPanSo、Telegram / QQ 频道和自定义 API，多源并发，坏源自动跳过。
 - **搜得准**：按相关度、季数、年份、画质排序，续集不会串；只把检测为可用的链接排在前面。
@@ -54,7 +54,7 @@
 - 电影：自动选体积最大的资源，生成 `.strm` + `movie.nfo` + `poster.jpg` + `fanart.jpg`。
 - 剧集：整部导入，按文件名解析 `SxxExx` / 第 N 季第 N 集，自动分季。
 - 导入后调用 Emby API 只刷新目标媒体库，爆米花很快就能看到。
-- 媒体库与影巢指向同一路径即可（同机或已挂载共享目录）。
+- 媒体库与觅影指向同一路径即可（同机或已挂载共享目录）。
 
 ### 字幕助手
 
@@ -96,8 +96,8 @@ docker compose up -d
 
 ### TVBox
 
-配置地址：`http://<影巢地址>:8787/tvbox/config`
-数据接口：`http://<影巢地址>:8787/tvbox/vod`
+配置地址：`http://<觅影地址>:8787/tvbox/config`
+数据接口：`http://<觅影地址>:8787/tvbox/vod`
 分类对应豆瓣榜单，详情页实时检索资源并生成播放地址（夸克自动转存 + 代理，有效期 6 小时）。
 
 ## 常用配置
@@ -111,7 +111,7 @@ docker compose up -d
 | `HOST` / `PORT` | 监听地址 / 端口，默认 `127.0.0.1:8787` |
 | `PANSOU_AUTOSTART` / `PANSOU_BIN` | 自动拉起本机 PanSou / 指定其路径 |
 | `ENABLE_ZHUYUN` / `ENABLE_L9` / `ENABLE_YUNSO` / `ENABLE_PANWS` / `ENABLE_QUARKPANSO` | 首次启动时创建对应公共渠道 |
-| `STRM_DIR` | 导入媒体库的根目录，默认 `~/Movies/CineNest` |
+| `STRM_DIR` | 导入媒体库的根目录，默认 `~/Movies/Miyin`（旧的 `CineNest` 目录会自动沿用） |
 | `EMBY_URL` / `EMBY_TOKEN` / `EMBY_LIBRARY_NAME` | 导入后自动刷新 Emby 媒体库 |
 | `AUTH_USER` / `AUTH_PASS` | 可选 HTTP Basic 登录，公网部署建议开启 |
 | `HTTPS_PROXY` | 可选出站代理，离线自动直连 |

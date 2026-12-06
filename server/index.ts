@@ -41,14 +41,18 @@ app.addHook('onRequest', async (request, reply) => {
   try {
     const lan = new URL(rawUrl, 'http://local').searchParams.get('lan');
     if (lan === '0') {
-      reply.setCookie('yingchao_lan', 'off', {
+      reply.setCookie('miyin_lan', 'off', {
         path: '/',
         maxAge: 365 * 24 * 60 * 60,
         sameSite: 'lax',
       });
     } else if (lan === '1') {
+      reply.clearCookie('miyin_lan', { path: '/' });
       reply.clearCookie('yingchao_lan', { path: '/' });
-      if (request.cookies) delete request.cookies.yingchao_lan;
+      if (request.cookies) {
+        delete request.cookies.miyin_lan;
+        delete request.cookies.yingchao_lan;
+      }
     }
   } catch {
     // 忽略非法 URL
@@ -72,7 +76,7 @@ app.setErrorHandler((error: unknown, _request, reply) => {
 try {
   await app.listen({ port: config.port, host: config.host });
   console.log('');
-  console.log('  影巢 · CineNest');
+  console.log('  觅影 · Miyin');
   console.log(`  API:  http://${config.host}:${config.port}/api/health`);
   console.log(`  Web:  http://${config.host}:${config.port}`);
   console.log(`  数据: ${config.dataDir}`);
