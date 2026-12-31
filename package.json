@@ -33,6 +33,9 @@
     "undici": "^7.30.1"
   },
   "devDependencies": {
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/cli": "^8.7.1",
+    "@capacitor/core": "^9.2.0",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.13.0",
     "@types/qrcode": "^1.5.6",

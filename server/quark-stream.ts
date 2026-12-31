@@ -14,10 +14,14 @@ const DEFAULT_CONCURRENCY = 4;
 // 单链 4 路与 8 路速度无差别。总并发 = 链数 × 4（两条链就是 4/4 共 8 路）。
 const MIN_CONCURRENCY = 4;
 const MAX_CONCURRENCY = 32;
-const MAX_PER_LINK_CONCURRENCY = 4;
+const MAX_PER_LINK_CONCURRENCY = 6;
 // 单条 PC/TV 链各最多 4 路；两条线时总并发 6–8，按实时吞吐动态调整比例。
 const PRIMARY_MAX_CONCURRENCY = 4;
-const SECONDARY_MAX_CONCURRENCY = 4;        // TV 上限也开到 4，动态限制生效时才用足
+const SECONDARY_MAX_CONCURRENCY = 6;        // TV 上限也开到 6，动态限制生效时才用足
+// 两条链时的总并发：粗步爬上 8 路，再按播放消费速度细调。
+const TOTAL_CONCURRENCY = 8;
+// 无字节到达才算连接空闲；限速期链路会长时间不吐字节，给足 18s 再判死。
+const IDLE_TIMEOUT_MS = 18_000;
 // 吞吐采样窗口：每隔这段时间重新评估 PC/TV 的速度并调整槽位配额。
 const THROUGHPUT_SAMPLE_MS = 5_000;
 const ADAPT_INTERVAL_MS = 400;
@@ -32,8 +36,6 @@ const FIRST_CHUNK_SIZE = 512 * 1024;
 // 首块只给「等到响应头」这么长时间：URL 失效时尽快换下一条入口，
 // 但响应头到了之后不限制 body 读取时间（客户端可能先缓冲再播）。
 const FIRST_HEADER_TIMEOUT_MS = 8000;
-// 无字节到达才算连接空闲；PC 持续低速但仍在送数据时不强制换线。
-const IDLE_TIMEOUT_MS = 8000;
 const HARD_COOLDOWN_MS = 60_000;
 
 export interface QuarkRangeStream {
@@ -60,6 +62,8 @@ interface OpenQuarkRangeStreamOptions {
   onBytes?: (bytes: number) => void;
   // 当前实际并发数变化时回调，用于前端展示。
   onConcurrency?: (value: number) => void;
+  // 片源字节数：用来决定并发档位（小文件少开连接，大文件才全力）。
+  knownSize?: number;
 }
 
 interface ParsedRange {
@@ -125,15 +129,23 @@ export async function openQuarkRangeStream(
   });
   // 单链最多 4 路；PC + TV 时以 4/2 的槽位比例调度，总数为 6 路。
   // PC 保持已验证的有效上限，TV 仍可预取并在 PC 异常时接手。
-  const maxLimit = Math.min(
+  let maxLimit = Math.min(
     MAX_CONCURRENCY,
     urls.length > 1
-      ? PRIMARY_MAX_CONCURRENCY + SECONDARY_MAX_CONCURRENCY
+      ? TOTAL_CONCURRENCY
       : Math.max(MIN_CONCURRENCY, urls.length * MAX_PER_LINK_CONCURRENCY),
   );
-  const minLimit = maxLimit;
   // 显式 adaptive=false 时用固定并发（压测用，不受上限约束）。
   const fixedConcurrency = options.adaptive === false;
+  // 按片源大小收紧并发上限：小文件开满连接只会白占账号带宽、更容易触发限速。
+  //   < 6GB → 2 路；6–20GB → 4 路；≥ 20GB（4K 原盘/60GB 级）→ 8 路全力。
+  const knownSize = Number(options.knownSize || 0);
+  const sizeCap =
+    knownSize > 0 ? (knownSize >= 20e9 ? Infinity : knownSize >= 6e9 ? 4 : 2) : Infinity;
+  if (!fixedConcurrency) {
+    maxLimit = Math.min(maxLimit, sizeCap);
+  }
+  const minLimit = fixedConcurrency ? Math.min(maxLimit, 3) : Math.min(2, maxLimit);
   let limit = fixedConcurrency
     ? Math.max(2, options.concurrency || DEFAULT_CONCURRENCY)
     : maxLimit;
@@ -316,6 +328,8 @@ export async function openQuarkRangeStream(
     // 后面的块在后台攒，队头的块有多少推多少。
     const pending = new Map<number, Block>();
     let pendingBytes = 0;
+    let consumedWindow = 0;
+    let neededBps = 0;
     let activeCount = 0;
     let fetchedInWindow = 0;
     let failedChunks = 0;
@@ -335,12 +349,28 @@ export async function openQuarkRangeStream(
       if (elapsed * 1000 < ADAPT_INTERVAL_MS) return;
       const previousLimit = limit;
       if (!fixedConcurrency) {
-        // 无失败就逐块爬升，只有出现失败/超时才降档。
+        // 以播放器真实消费速度（≈码率）为基准反馈：
+        //   拉流速度 < 2.2×消费速度 → 加一路；> 4.4×且已领先 64MB → 减一路。
+        // 大小档位只给上限，实际用几路由片子的码率决定。
+        const servedBps = consumedWindow / Math.max(elapsed, 0.001);
+        if (servedBps > 0) {
+          neededBps = neededBps ? neededBps * 0.6 + servedBps * 0.4 : servedBps;
+        }
+        const haveBps = fetchedInWindow / Math.max(elapsed, 0.001);
+        const wantBps = neededBps * 2.2;
         if (failedChunks > 0) {
           limit = Math.max(minLimit, limit - 1);
+        } else if (neededBps > 0) {
+          if (haveBps < wantBps) {
+            limit = Math.min(maxLimit, limit + 1);
+          } else if (haveBps > wantBps * 2 && pendingBytes > 64 * 1024 * 1024) {
+            limit = Math.max(minLimit, limit - 1);
+          }
         } else {
+          // 刚起播还没测到消费速度：先按大小档位粗爬到上限。
           limit = Math.min(maxLimit, limit + 4);
         }
+        consumedWindow = 0;
         if (limit !== previousLimit) options.onConcurrency?.(limit);
       }
       if (elapsed > 0 && activeCount > 0) {
@@ -513,6 +543,7 @@ export async function openQuarkRangeStream(
           const remain = block.expected - block.consumed;
           const out = part.length > remain ? part.subarray(0, remain) : part;
           block.consumed += out.length;
+          consumedWindow += out.length;
           pendingBytes -= part.length;
           yield out;
           continue;
@@ -542,6 +573,7 @@ export async function openQuarkRangeStream(
           if (done) break;
           if (!value || !value.length) continue;
           firstReceived += value.length;
+          consumedWindow += value.length;
           fetchedInWindow += value.length;
           linkWindowBytes[firstUrlIndex] += value.length;
           options.onBytes?.(value.length);

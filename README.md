@@ -55,6 +55,9 @@
 - 剧集：整部导入，按文件名解析 `SxxExx` / 第 N 季第 N 集，自动分季。
 - 导入后调用 Emby API 只刷新目标媒体库，爆米花很快就能看到。
 - 媒体库与觅影指向同一路径即可（同机或已挂载共享目录）。
+- **WebDAV 出口**：`STRM_DIR` 同时以只读 WebDAV 暴露在 `/dav`，
+  网易爆米花（2.9.4+）直接添加「WebDAV」→ 地址 `http://<觅影所在电脑的局域网 IP>:8787`、路径 `/dav` 即可扫描 `.strm` 出海报墙，不用配 SMB/共享目录。
+  读取 `.strm` 时会把里面的播放地址自动改写为客户端当前访问的 hosts，盒子上不会拿到 `127.0.0.1`。
 
 ### 字幕助手
 
@@ -111,7 +114,7 @@ docker compose up -d
 | `HOST` / `PORT` | 监听地址 / 端口，默认 `127.0.0.1:8787` |
 | `PANSOU_AUTOSTART` / `PANSOU_BIN` | 自动拉起本机 PanSou / 指定其路径 |
 | `ENABLE_ZHUYUN` / `ENABLE_L9` / `ENABLE_YUNSO` / `ENABLE_PANWS` / `ENABLE_QUARKPANSO` | 首次启动时创建对应公共渠道 |
-| `STRM_DIR` | 导入媒体库的根目录，默认 `~/Movies/Miyin`（旧的 `CineNest` 目录会自动沿用） |
+| `STRM_DIR` | 导入媒体库的根目录（同时是 WebDAV `/dav` 的根），默认 `~/Movies/Miyin`（旧的 `CineNest` 目录会自动沿用） |
 | `EMBY_URL` / `EMBY_TOKEN` / `EMBY_LIBRARY_NAME` | 导入后自动刷新 Emby 媒体库 |
 | `AUTH_USER` / `AUTH_PASS` | 可选 HTTP Basic 登录，公网部署建议开启 |
 | `HTTPS_PROXY` | 可选出站代理，离线自动直连 |

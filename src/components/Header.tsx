@@ -6,6 +6,7 @@ const NAV = [
   { to: '/', label: '首页', end: true },
   { to: '/movies', label: '电影' },
   { to: '/tv', label: '剧集' },
+  { to: '/charts', label: '榜单' },
   { to: '/search', label: '搜索' },
 ];
 

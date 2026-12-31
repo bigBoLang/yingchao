@@ -5,6 +5,7 @@ import {
   Database,
   Film,
   HardDrive,
+  ListChecks,
   Radio,
   Sparkles,
   Tv,
@@ -12,9 +13,8 @@ import {
 import type { HomeResponse } from '../types';
 import { api } from '../api';
 import { useApi } from '../hooks/useApi';
-import { Hero } from '../components/Hero';
 import { HistoryRow } from '../components/HistoryRow';
-import { SectionRow } from '../components/SectionRow';
+import { ChartBlock } from '../components/ChartBlock';
 import { CardSkeleton, EmptyState } from '../components/EmptyState';
 import { formatCount } from '../lib/format';
 
@@ -24,15 +24,6 @@ export function HomePage() {
   if (loading) {
     return (
       <div className="container page">
-        <div className="hero-skeleton">
-          <div>
-            <div className="skeleton skeleton-line tiny" />
-            <div className="skeleton skeleton-title" />
-            <div className="skeleton skeleton-line" />
-            <div className="skeleton skeleton-line medium" />
-          </div>
-          <div className="skeleton skeleton-hero-poster" />
-        </div>
         <div className="grid-cards">
           {Array.from({ length: 8 }, (_, index) => (
             <CardSkeleton key={index} />
@@ -62,8 +53,6 @@ export function HomePage() {
 
   return (
     <div className="home-page">
-      {data.hero ? <Hero subject={data.hero} /> : null}
-
       <div className="container">
         <section className="stats-strip">
           <div className="stat">
@@ -119,9 +108,7 @@ export function HomePage() {
 
         <HistoryRow />
 
-        {data.sections.map((section, index) => (
-          <SectionRow key={section.key} section={section} index={index} />
-        ))}
+        {data.sections.length ? <ChartBlock sections={data.sections} /> : null}
 
         <section className="home-bottom">
           <div>
@@ -143,6 +130,14 @@ export function HomePage() {
               <div>
                 <strong>剧集片库</strong>
                 <span>{formatCount(stats.tvs)} 部作品</span>
+              </div>
+              <ArrowRight size={18} />
+            </Link>
+            <Link to="/charts" className="category-tile">
+              <ListChecks size={22} />
+              <div>
+                <strong>全部榜单</strong>
+                <span>热榜、口碑榜与分类榜</span>
               </div>
               <ArrowRight size={18} />
             </Link>

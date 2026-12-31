@@ -124,7 +124,7 @@ export function ChannelModal({
   return (
     <Modal
       title={channel ? '编辑渠道' : '添加检索渠道'}
-      subtitle="渠道可以是 PanSou、竹云盘搜、公共网盘搜索，也可以是任意返回 JSON 的搜索 API"
+      subtitle="目前只支持 PanSou 渠道；搜索范围和结果都只保留夸克网盘"
       onClose={onClose}
       wide
       footer={
@@ -162,7 +162,7 @@ export function ChannelModal({
           <label>
             <span>渠道类型</span>
             <select value={type} onChange={(event) => setType(event.target.value as ChannelType)}>
-              {(Object.keys(TYPE_LABELS) as ChannelType[]).map((value) => (
+              {(['pansou'] as ChannelType[]).map((value) => (
                 <option key={value} value={value}>
                   {TYPE_LABELS[value]}
                 </option>
@@ -215,15 +215,7 @@ export function ChannelModal({
             spellCheck={false}
           />
           <small>
-            {type === 'zhuyun'
-              ? 'maxDecode 控制每次最多解析多少条链接，timeoutMs 控制 SSE 读取时长。'
-              : type === 'quarkpanso'
-                ? 'size 控制返回条数，minIntervalMs 控制请求间隔（默认 60000 毫秒）；频控期间会自动跳过。'
-                : type === 'yunso' || type === 'panws'
-                  ? 'maxResults 控制最多保留多少条结果，timeoutMs 控制请求超时。'
-                  : type === 'pansou'
-                    ? '可配置 apiKey、headers、channels、plugins、onlyCloudTypes、searchPath 等；留空即可。'
-                    : 'search.url 支持 {query}、{queryEncoded}、{year} 占位符；itemsPath 指向结果数组；fields 做字段映射。'}
+            可配置 apiKey、headers、channels、onlyCloudTypes、searchPath 等；留空即可。
           </small>
         </label>
 

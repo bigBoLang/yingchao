@@ -48,12 +48,46 @@ export interface Section {
   subtitle: string;
   type: MediaType;
   items: Subject[];
+  /** 豆瓣榜单总数，用于卡片上的「共 N 部」。 */
+  total?: number;
 }
 
 export interface HomeResponse {
   hero: Subject | null;
   sections: Section[];
   stats: Stats;
+}
+
+export type CollectionGroupKey = 'hot' | 'best' | 'genre' | 'list' | 'soon';
+
+export interface CollectionGroup {
+  key: CollectionGroupKey;
+  title: string;
+  subtitle: string;
+}
+
+export interface CollectionDef {
+  title: string;
+  subtitle: string;
+  type: MediaType;
+  count: number;
+  group: CollectionGroupKey;
+  ttlHours?: number;
+}
+
+export interface ChartsResponse {
+  groups: Array<CollectionGroup & { sections: Section[] }>;
+  defs: Record<string, CollectionDef>;
+  homeSections: string[];
+  maxHomeSections: number;
+}
+
+export interface CollectionsResponse {
+  items: Array<{ key: string; count: number; updatedAt: number }>;
+  groups: CollectionGroup[];
+  defs: Record<string, CollectionDef>;
+  homeSections: string[];
+  maxHomeSections: number;
 }
 
 export interface Stats {
@@ -216,11 +250,12 @@ export interface SettingsResponse {
     defaultExternal: string;
   };
   runtime: RuntimeSettings;
+  homeSections?: string[];
+  maxHomeSections?: number;
   config: {
     port: number;
     dataDir: string;
     pansouBaseUrl: string;
-    zhuyunBaseUrl: string;
   };
 }
 
@@ -288,7 +323,7 @@ export interface AdminOverview {
   stats: Stats;
   jobs: Job[];
   collections: Array<{ key: string; count: number; updatedAt: number }>;
-  collectionDefs: Record<string, { title: string; subtitle: string; type: MediaType; count: number }>;
+  collectionDefs: Record<string, CollectionDef>;
   channels: Channel[];
   runtime: RuntimeSettings;
   quarkCookieSet: boolean;

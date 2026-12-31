@@ -32,6 +32,7 @@ import type {
   Channel,
   ChannelType,
   CloudCapability,
+  CollectionsResponse,
   Job,
   QuarkSpaceResponse,
   RuntimeSettings,
@@ -52,7 +53,7 @@ import {
   subscribeQuarkAccount,
 } from '../lib/quark-client';
 
-type Tab = 'channels' | 'cache' | 'player' | 'about';
+type Tab = 'channels' | 'charts' | 'cache' | 'player' | 'about';
 
 const CHANNEL_TYPE_LABELS: Record<ChannelType, string> = {
   pansou: 'PanSou',
@@ -66,14 +67,6 @@ const CHANNEL_TYPE_LABELS: Record<ChannelType, string> = {
 // /api/config 还没返回时的兜底：只列觅影确实能直接播放的网盘。
 const FALLBACK_CAPABILITIES: CloudCapability[] = [
   {
-    cloudType: 'mobile',
-    label: '移动云盘',
-    mode: 'direct',
-    playable: true,
-    requiresLogin: false,
-    note: '公开分享可直接播放',
-  },
-  {
     cloudType: 'quark',
     label: '夸克网盘',
     mode: 'login',
@@ -81,18 +74,11 @@ const FALLBACK_CAPABILITIES: CloudCapability[] = [
     requiresLogin: true,
     note: '需先配置夸克 Cookie 或扫码登录',
   },
-  {
-    cloudType: 'other',
-    label: '视频直链',
-    mode: 'direct',
-    playable: true,
-    requiresLogin: false,
-    note: 'mp4 / m3u8 直链直接播放',
-  },
 ];
 
 const TABS: Array<{ id: Tab; label: string; icon: React.ReactNode }> = [
   { id: 'channels', label: '渠道管理', icon: <Server size={16} /> },
+  { id: 'charts', label: '豆瓣榜单', icon: <ListChecks size={16} /> },
   { id: 'cache', label: '缓存与巡检', icon: <Database size={16} /> },
   { id: 'player', label: '播放器', icon: <Play size={16} /> },
   { id: 'about', label: '关于', icon: <Info size={16} /> },
@@ -112,6 +98,8 @@ export function SettingsPage() {
   const [runtime, setRuntime] = useState<RuntimeSettings | null>(null);
   const [player, setPlayer] = useState<SettingsResponse['player'] | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [savingCharts, setSavingCharts] = useState(false);
+  const [homeSections, setHomeSections] = useState<string[]>([]);
   const [space, setSpace] = useState<QuarkSpaceResponse | null>(null);
   const [spaceError, setSpaceError] = useState('');
   const [cleaningSpace, setCleaningSpace] = useState(false);
@@ -121,6 +109,7 @@ export function SettingsPage() {
 
   const overview = useApi<AdminOverview>(() => api('/api/admin/overview'), []);
   const settings = useApi<SettingsResponse>(() => api('/api/settings'), []);
+  const collectionsApi = useApi<CollectionsResponse>(() => api('/api/collections'), []);
   const channelsApi = useApi<{ items: Channel[]; presets: ChannelPreset[] }>(
     () => api('/api/channels'),
     [],
@@ -146,6 +135,7 @@ export function SettingsPage() {
   useEffect(() => {
     if (settings.data?.runtime) setRuntime(settings.data.runtime);
     if (settings.data?.player) setPlayer(settings.data.player);
+    if (settings.data?.homeSections) setHomeSections(settings.data.homeSections);
   }, [settings.data]);
 
   const loadSpace = () => {
@@ -294,6 +284,32 @@ export function SettingsPage() {
       toast.push(error instanceof Error ? error.message : '保存失败', 'error');
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  const toggleHomeSection = (key: string) => {
+    const limit = collectionsApi.data?.maxHomeSections || 16;
+    setHomeSections((current) => {
+      if (current.includes(key)) return current.filter((item) => item !== key);
+      if (current.length >= limit) return current;
+      return [...current, key];
+    });
+  };
+
+  const saveHomeSections = async () => {
+    setSavingCharts(true);
+    try {
+      await api('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ homeSections }),
+      });
+      toast.push('首页榜单已保存', 'success');
+      settings.reload();
+      collectionsApi.reload();
+    } catch (error) {
+      toast.push(error instanceof Error ? error.message : '保存失败', 'error');
+    } finally {
+      setSavingCharts(false);
     }
   };
 
@@ -475,7 +491,9 @@ export function SettingsPage() {
           </div>
 
           <div className="channel-list">
-            {(channelsApi.data?.items || []).map((channel) => (
+            {(channelsApi.data?.items || [])
+              .filter((channel) => channel.type === 'pansou')
+              .map((channel) => (
               <article key={channel.id} className={`channel-card ${channel.enabled ? '' : 'disabled'}`}>
                 <div className="channel-card-main">
                   <div className={`channel-type-icon type-${channel.type}`}>
@@ -558,17 +576,90 @@ export function SettingsPage() {
                 </div>
               </article>
             ))}
-            {!channelsApi.data?.items.length ? (
-              <div className="inline-empty">还没有渠道，点击右上角添加 PanSou 或公共网盘搜索。</div>
+            {!channelsApi.data?.items.some((channel) => channel.type === 'pansou') ? (
+              <div className="inline-empty">还没有渠道，点击右上角添加 PanSou。</div>
             ) : null}
           </div>
 
           <div className="settings-note">
             <Info size={16} />
             <p>
-              PanSou 默认由觅影自动拉起并监听 <code>http://localhost:8888</code>。竹云盘搜、L9、小云搜索、
-              盘万搜和 QuarkPanSo 都是公共节点，可能限流或触发人机校验，建议保留多个渠道互为备用。
-              Telegram 频道需要代理才能访问 t.me；腾讯 QQ 频道需先在 PanSou 的 QQPD 管理页扫码登录。
+              PanSou 默认由觅影自动拉起并监听 <code>http://localhost:8888</code>，所有检索只保留夸克网盘链接。
+              Telegram 频道需要代理才能访问 t.me；公共 PanSou 节点适合在结果不足时作为备用源。
+            </p>
+          </div>
+        </section>
+      ) : null}
+
+      {tab === 'charts' ? (
+        <section className="settings-section">
+          <div className="settings-section-head">
+            <div>
+              <h2>豆瓣榜单</h2>
+              <p>
+                全部 {Object.keys(collectionsApi.data?.defs || {}).length} 个榜单都会缓存到本地；
+                勾选的要展示在首页，最多 {collectionsApi.data?.maxHomeSections || 16} 个。
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={saveHomeSections}
+              disabled={savingCharts}
+            >
+              {savingCharts ? <Loader2 size={15} className="spin" /> : <Save size={15} />}
+              保存首页榜单
+            </button>
+          </div>
+
+          <div className="chart-settings">
+            {(collectionsApi.data?.groups || []).map((group) => {
+              const defs = collectionsApi.data?.defs || {};
+              const keys = Object.keys(defs).filter((key) => defs[key].group === group.key);
+              return (
+                <div className="chart-settings-group" key={group.key}>
+                  <div className="chart-settings-head">
+                    <div>
+                      <h3>{group.title}</h3>
+                      <p>{group.subtitle}</p>
+                    </div>
+                    <span className="mini-badge">{keys.length} 个</span>
+                  </div>
+                  <div className="chart-settings-list">
+                    {keys.map((key) => {
+                      const checked = (homeSections || []).includes(key);
+                      return (
+                        <label
+                          key={key}
+                          className={`chart-toggle ${checked ? 'checked' : ''}`}
+                          title={defs[key].subtitle}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleHomeSection(key)}
+                          />
+                          <span>
+                            <strong>{defs[key].title}</strong>
+                            <em>
+                              {defs[key].type === 'tv' ? '剧集' : '电影'} ·{' '}
+                              {defs[key].ttlHours || 6}h 刷新
+                            </em>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="settings-note">
+            <Info size={16} />
+            <p>
+              首页建议保留 4–6 个：实时热榜负责新鲜度，口碑榜和 Top 250 负责质量，分类榜负责覆盖。
+              其余榜单仍会出现在「全部榜单」页面。
             </p>
           </div>
         </section>
@@ -1296,7 +1387,7 @@ export function SettingsPage() {
               <ul className="feature-list">
                 <li><CheckCircle2 size={15} />豆瓣正在热映、热门剧集、Top250 等榜单同步</li>
                 <li><CheckCircle2 size={15} />按片名搜索豆瓣条目，详情页直接检索网盘</li>
-                <li><CheckCircle2 size={15} />PanSou / 竹云盘搜 / 自定义 HTTP 三种渠道</li>
+                <li><CheckCircle2 size={15} />PanSou 渠道，只检索夸克网盘</li>
                 <li><CheckCircle2 size={15} />夸克分享链接有效性检测</li>
                 <li><CheckCircle2 size={15} />资源本地缓存、定时刷新与失效巡检</li>
                 <li>
@@ -1336,7 +1427,6 @@ export function SettingsPage() {
                 <div><dt>数据目录</dt><dd>{settings.data?.config.dataDir || '—'}</dd></div>
                 <div><dt>服务端口</dt><dd>{settings.data?.config.port || 8787}</dd></div>
                 <div><dt>PanSou 默认地址</dt><dd>{settings.data?.config.pansouBaseUrl || '—'}</dd></div>
-                <div><dt>竹云默认地址</dt><dd>{settings.data?.config.zhuyunBaseUrl || '—'}</dd></div>
                 <div><dt>影视条目</dt><dd>{overview.data?.stats.subjects || 0}</dd></div>
                 <div><dt>缓存资源</dt><dd>{overview.data?.stats.resources || 0}</dd></div>
               </dl>

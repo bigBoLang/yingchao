@@ -348,7 +348,8 @@ export async function searchSubjectResources(
   subject: Subject,
   opts: { force?: boolean; cloudType?: CloudType | 'all' } = {},
 ): Promise<SearchResponse> {
-  const cloudType = opts.cloudType || 'quark';
+  // 目前只做夸克：忽略调用方传入的云盘类型，缓存 key 也统一成 quark。
+  const cloudType: CloudType = 'quark';
   const key = `${subject.id}:${cloudType}`;
   const running = inflight.get(key);
   if (running) return running;
@@ -366,7 +367,7 @@ async function runSubjectSearch(
   opts: { force?: boolean; cloudType?: CloudType | 'all' },
 ): Promise<SearchResponse> {
   const runtime = getRuntimeSettings();
-  const cloudType = opts.cloudType || 'quark';
+  const cloudType: CloudType = 'quark';
   const state = getSubjectSearchState(subject.id);
   const cachedResources = listResourcesForSubject(subject.id, cloudType, false);
   const age = state.lastSearchedAt > 0 ? now() - state.lastSearchedAt : Number.POSITIVE_INFINITY;

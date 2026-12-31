@@ -1,0 +1,16 @@
+{
+  "pc": {
+    "accessToken": "填入 miyin.quark.pc.v1 的 JSON",
+    "refreshToken": "",
+    "expiresAt": 0,
+    "deviceId": "",
+    "userId": ""
+  },
+  "tv": {
+    "accessToken": "填入 miyin.quark.tv.v1 的 JSON",
+    "refreshToken": "",
+    "expiresAt": 0,
+    "deviceId": "",
+    "userId": ""
+  }
+}

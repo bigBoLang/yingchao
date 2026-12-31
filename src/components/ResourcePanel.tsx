@@ -38,14 +38,7 @@ function isCamVersion(...texts: string[]): boolean {
 }
 
 const CLOUD_FILTERS: Array<{ value: CloudType | 'all'; label: string }> = [
-  { value: 'all', label: '全部' },
   { value: 'quark', label: '夸克' },
-  { value: 'mobile', label: '移动' },
-  { value: 'baidu', label: '百度' },
-  { value: 'aliyun', label: '阿里' },
-  { value: 'uc', label: 'UC' },
-  { value: 'xunlei', label: '迅雷' },
-  { value: 'magnet', label: '磁力' },
 ];
 
 const STATUS_RANK: Record<Resource['status'], number> = {
@@ -258,7 +251,7 @@ export function ResourcePanel({
       if (errors.length) {
         toast.push(`${errors.length} 个渠道返回错误，可展开查看详情`, 'info');
       } else if (result.resources.length === 0) {
-        toast.push('没有检索到资源，可以尝试其他网盘或稍后再试', 'info');
+        toast.push('没有检索到夸克资源，稍后再试或检查 PanSou 渠道', 'info');
       } else {
         toast.push(`检索完成，共 ${result.resources.length} 条缓存资源`, 'success');
       }
@@ -293,9 +286,9 @@ export function ResourcePanel({
       if (cancelled) return;
       attempts += 1;
       try {
-        // 拉全部网盘，切换上方网盘筛选时不需要重新请求。
+        // 只拉夸克资源；后台检测/补别名期间轮询轻量接口。
         const data = await api<{ resources: Resource[]; searchedAt?: number }>(
-          `/api/subjects/${subject.id}/resources?cloudType=all`,
+          `/api/subjects/${subject.id}/resources?cloudType=quark`,
         );
         if (cancelled) return;
         if (Array.isArray(data.resources)) {
@@ -469,8 +462,7 @@ export function ResourcePanel({
             <span className="resource-count">{resources.length}</span>
           </h2>
           <p>
-            网页版支持夸克站内转存与播放；其他网盘保留检索，可复制链接到对应 App 打开。
-            链接来自公开搜索渠道，缓存于本地并定期检测可用性。
+            只检索夸克网盘，支持站内转存与播放。链接来自 PanSou，缓存于本地并定期检测可用性。
           </p>
         </div>
         <div className="resource-panel-actions">
@@ -515,7 +507,7 @@ export function ResourcePanel({
         </div>
         <span className="resource-hint">
           <ShieldCheck size={14} />
-          自动检测夸克 / 移动云盘分享有效性
+          自动检测夸克分享有效性
         </span>
       </div>
 
@@ -527,7 +519,7 @@ export function ResourcePanel({
               <em>{totalVisibleCount}</em>
             </span>
             <span className="source-stats-hint">
-              按网盘类型分组，含有效 / 待检测 / 需提取码
+              按渠道分组，含有效 / 待检测 / 需提取码
             </span>
           </div>
           {cloudStats.map((group) => (

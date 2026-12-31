@@ -46,8 +46,12 @@ import {
 import type { Channel, CloudType, MediaType, Subject } from './types.js';
 import {
   COLLECTIONS,
+  HOME_SECTIONS_SETTING,
+  collectionCatalog,
   ensureSubjectDetail,
+  getChartGroups,
   getHomeSections,
+  normalizeHomeSectionKeys,
   searchSubjects,
 } from './douban.js';
 import { CHANNEL_PRESETS, testChannel } from './channels/index.js';
@@ -93,6 +97,7 @@ import { CLOUD_CAPABILITIES, PLAYABLE_WITHOUT_LOGIN } from './playable.js';
 import { runJob } from './scheduler.js';
 import { registerTvboxRoutes } from './tvbox.js';
 import { registerCatvodRoutes } from './catvod.js';
+import { registerWebdavRoutes } from './webdav.js';
 import { resolveQuarkShareMeta } from './share-meta.js';
 import { exchangeTvToken } from './quark-tv-relay.js';
 
@@ -395,6 +400,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     time: now(),
   }));
 
+  // APK / 新设备首次打开时，把打包时内置的夸克 PC/TV 登录态交给前端写入 localStorage。
+  // 文件不进 git：放在项目根的 .quark-tokens.json，改完无需重启。
+  app.get('/api/bootstrap/quark', async () => {
+    try {
+      const raw = fs.readFileSync(path.join(config.root, '.quark-tokens.json'), 'utf8');
+      const parsed = JSON.parse(raw) as { pc?: unknown; tv?: unknown };
+      return { pc: parsed.pc || null, tv: parsed.tv || null };
+    } catch {
+      return { pc: null, tv: null };
+    }
+  });
+
   app.get('/api/home', async (_request, reply) => {
     try {
       const sections = await getHomeSections();
@@ -696,11 +713,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       reply.code(400);
       return { error: '请填写渠道名称' };
     }
-    if (
-      !['pansou', 'zhuyun', 'http', 'quarkpanso', 'yunso', 'panws'].includes(body.type || '')
-    ) {
+    if ((body.type || '') !== 'pansou') {
       reply.code(400);
-      return { error: '渠道类型必须是 pansou、zhuyun、http、quarkpanso、yunso 或 panws' };
+      return { error: '目前只支持 PanSou 渠道' };
     }
     const channel = createChannel({
       name: body.name.trim(),
@@ -728,12 +743,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       reply.code(404);
       return { error: '渠道不存在' };
     }
-    if (
-      body.type != null &&
-      !['pansou', 'zhuyun', 'http', 'quarkpanso', 'yunso', 'panws'].includes(body.type)
-    ) {
+    if (body.type != null && body.type !== 'pansou') {
       reply.code(400);
-      return { error: '渠道类型必须是 pansou、zhuyun、http、quarkpanso、yunso 或 panws' };
+      return { error: '目前只支持 PanSou 渠道' };
     }
     let configPatch = body.config;
     if (configPatch) {
@@ -793,11 +805,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       quarkNetMode: getQuarkNetworkMode(),
       player: { ...PLAYER_DEFAULTS, ...getSetting('player_prefs', {}) },
       runtime: getRuntimeSettings(),
+      homeSections: collectionCatalog().homeSections,
+      maxHomeSections: collectionCatalog().maxHomeSections,
       config: {
         port: config.port,
         dataDir: config.dataDir,
         pansouBaseUrl: config.pansouBaseUrl,
-        zhuyunBaseUrl: config.zhuyunBaseUrl,
       },
     };
   });
@@ -810,6 +823,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       quarkNetMode?: 'auto' | 'proxy' | 'direct';
       player?: Record<string, unknown>;
       runtime?: Record<string, unknown>;
+      homeSections?: unknown;
     };
     if (typeof body.quarkCookie === 'string') {
       setSetting('quark_cookie', body.quarkCookie.trim());
@@ -861,6 +875,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       }
       setSetting('runtime_settings', next);
     }
+    if (body.homeSections !== undefined) {
+      const keys = normalizeHomeSectionKeys(body.homeSections);
+      if (!keys) {
+        reply.code(400);
+        return { error: '首页榜单格式不正确' };
+      }
+      setSetting(HOME_SECTIONS_SETTING, keys);
+    }
     const cookie = getQuarkCookie();
     return {
       ok: true,
@@ -874,6 +896,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       quarkNetMode: getQuarkNetworkMode(),
       player: { ...PLAYER_DEFAULTS, ...getSetting('player_prefs', {}) },
       runtime: getRuntimeSettings(),
+      homeSections: collectionCatalog().homeSections,
     };
   });
 
@@ -1171,12 +1194,50 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // 解析结果缓存 10 分钟，避免播放器每次 HEAD/拖动进度条都重新转存+取链。
   const streamResolveCache = new Map<string, { proxyUrl: string; at: number }>();
   const STREAM_RESOLVE_TTL = 10 * 60 * 1000;
+  // 解析结果（streamKey → proxyUrl）持久化到 SQLite：重启后短时间内启播直接命中、跳过取链。
+  // proxyUrl 内含夸克直链，保守只信 10 分钟；过期或拉流失败会自动重解析。
+  const STREAM_CACHE_KEY = 'stream_resolve_cache_v1';
+  let streamCacheLoaded = false;
+  let streamPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  const ensureStreamCacheLoaded = () => {
+    if (streamCacheLoaded) return;
+    streamCacheLoaded = true;
+    try {
+      const raw = getSetting<string>(STREAM_CACHE_KEY, '');
+      if (!raw) return;
+      const obj = JSON.parse(raw) as Record<string, { proxyUrl: string; at: number }>;
+      const now = Date.now();
+      for (const [k, v] of Object.entries(obj)) {
+        if (v && v.proxyUrl && now - v.at < STREAM_RESOLVE_TTL) streamResolveCache.set(k, v);
+      }
+    } catch {
+      // 缓存损坏忽略
+    }
+  };
+  const persistStreamCache = () => {
+    if (streamPersistTimer) return;
+    streamPersistTimer = setTimeout(() => {
+      streamPersistTimer = null;
+      try {
+        const obj: Record<string, { proxyUrl: string; at: number }> = {};
+        const now = Date.now();
+        for (const [k, v] of streamResolveCache) {
+          if (now - v.at < STREAM_RESOLVE_TTL) obj[k] = v;
+        }
+        setSetting(STREAM_CACHE_KEY, JSON.stringify(obj));
+      } catch {
+        // 写盘失败忽略
+      }
+    }, 3000);
+  };
 
   app.route({
     method: ['GET', 'HEAD'],
     url: '/api/stream/:key',
     handler: async (request, reply) => {
-      const { key } = request.params as { key: string };
+      const { key: rawKey } = request.params as { key: string };
+      // 允许 URL 末尾带视频扩展名（Emby 靠它识别 .strm），验签前去掉
+      const key = rawKey.replace(/\.[A-Za-z0-9]{2,4}$/, '');
       const parsed = verifyStreamKey(key);
       if (!parsed) {
         reply.code(403);
@@ -1187,6 +1248,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         reply.code(404);
         return '资源不存在';
       }
+      // HEAD 探测快速返回（不解析夸克），让 Emby 扫描 .strm 时秒过
+      if (request.method === 'HEAD') {
+        reply.header('Content-Length', Number(parsed.s || 0));
+        reply.header('Content-Type', 'video/mp4');
+        reply.header('Accept-Ranges', 'bytes');
+        return reply.code(200).send();
+      }
+      ensureStreamCacheLoaded();
       let proxyUrl = '';
       const cached = streamResolveCache.get(key);
       if (cached && Date.now() - cached.at < STREAM_RESOLVE_TTL) {
@@ -1205,6 +1274,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           });
           proxyUrl = result.proxyUrl;
           streamResolveCache.set(key, { proxyUrl, at: Date.now() });
+          persistStreamCache();
           if (streamResolveCache.size > 300) {
             const oldest = streamResolveCache.keys().next().value;
             if (oldest) streamResolveCache.delete(oldest);
@@ -1217,11 +1287,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const target = verifyPlayToken(proxyUrl.replace(/^\/api\/play\//, ''));
       if (!target) {
         streamResolveCache.delete(key);
+        persistStreamCache();
         reply.code(502);
         return '播放地址解析失败';
       }
       reply.header('Access-Control-Allow-Origin', '*');
-      return proxyStream(request, reply, target, key);
+      // 片源字节数决定并发档位：小文件 2 路、大文件才开满。
+      return proxyStream(request, reply, target, key, Number(parsed.s || 0));
     },
   });
 
@@ -1573,7 +1645,7 @@ ${uniqueid}
             ? `${stem}.S${pad(item.season)}E${pad(item.episode, item.episode > 99 ? 3 : 2)}.strm`
             : `${safeName(item.file.name.replace(/\.[^.]+$/, ''))}.strm`;
           const filePath = path.join(dir, strmName);
-          fs.writeFileSync(filePath, `${base}/api/stream/${key}\n`, 'utf8');
+          fs.writeFileSync(filePath, `${base}/api/stream/${key}${path.extname(item.file.name) || '.mp4'}\n`, 'utf8');
           results.push({ title: item.file.name, path: filePath });
         }
 
@@ -1592,7 +1664,7 @@ ${uniqueid}
         });
         fs.mkdirSync(config.strmDir, { recursive: true });
         const filePath = path.join(config.strmDir, `${title}.strm`);
-        fs.writeFileSync(filePath, `${base}/api/stream/${key}\n`, 'utf8');
+        fs.writeFileSync(filePath, `${base}/api/stream/${key}${path.extname(video.name) || '.mp4'}\n`, 'utf8');
         if (subject) {
           writeNfo(config.strmDir, 'movie', subject);
           if (subject.poster) {
@@ -1791,6 +1863,7 @@ ${uniqueid}
     reply: FastifyReply,
     target: ProxyTarget,
     statKey: string,
+    knownSize = 0,
   ): Promise<unknown> {
       let host = '';
       try {
@@ -1859,7 +1932,9 @@ ${uniqueid}
           skipBytes: skip,
           signal: abortParallel.signal,
           ...(chunkMb ? { chunkSize: chunkMb * 1024 * 1024 } : {}),
-          // 并发按「链数 × 4」固定分配，两条链即 4/4 共 8 路。
+          // 并发按片源大小定档：<6GB 2 路、6–20GB 4 路、≥20GB 8 路全力，
+          // 再按播放器实际消费速度反馈微调。
+          knownSize,
           // 统计从 CDN 实际拉取的字节，前端换算成实时网速。
           onBytes: (bytes) => addPlayBytes(statKey, bytes),
           // 并发数由 openQuarkRangeStream 固定为每链 4 路，
@@ -2016,13 +2091,45 @@ ${uniqueid}
 
   app.get('/api/collections', async () => ({
     items: listCollections(),
-    defs: COLLECTIONS,
+    ...collectionCatalog(),
   }));
+
+  // 全部豆瓣榜单，按组返回；底层仍走本地缓存和逐个榜单的 TTL。
+  app.get('/api/charts', async (_request, reply) => {
+    try {
+      const groups = await getChartGroups();
+      const counts = getResourceStatsForSubjects(
+        [...new Set(groups.flatMap((group) => group.sections.flatMap((s) => s.items.map((i) => i.id))))],
+      );
+      const catalog = collectionCatalog();
+      return {
+        groups: groups.map((group) => ({
+          ...group,
+          sections: group.sections.map((section) => ({
+            ...section,
+            items: section.items.slice(0, 18).map((item) => ({
+              ...item,
+              resourceCount: counts[item.id] || 0,
+            })),
+          })),
+        })),
+        defs: catalog.defs,
+        homeSections: catalog.homeSections,
+        maxHomeSections: catalog.maxHomeSections,
+      };
+    } catch (error) {
+      reply.code(502);
+      return { error: `豆瓣榜单获取失败：${errorMessage(error)}` };
+    }
+  });
 
   if (!config.webClientMode) {
     await registerTvboxRoutes(app);
     await registerCatvodRoutes(app);
   }
+
+  // 只读 WebDAV 出口：把 STRM_DIR 挂给网易爆米花（读取 .strm 自动刮削）。
+  registerWebdavRoutes(app);
 }
 
 export async function registerStatic(app: FastifyInstance): Promise<void> {

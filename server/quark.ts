@@ -745,6 +745,50 @@ const playUrlCache = new Map<
 const SAVED_FILE_TTL_MS = 10 * 60 * 1000;
 const PLAY_URL_TTL_MS = 5 * 60 * 1000;
 
+// 转存结果（shareId:fid:账号 → 我的夸克里的 savedFid）持久化到 SQLite：
+// savedFid 本身稳定，持久化后重启/隔天不再重复转存（省掉那 ~7 秒）。
+// 若 savedFid 因「我的夸克」被清理而失效，会在取链失败时自动重转一次。
+const SAVED_CACHE_KEY = 'quark_saved_cache_v1';
+const SAVED_PERSIST_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+let savedPersistTimer: ReturnType<typeof setTimeout> | null = null;
+function loadSavedCache() {
+  try {
+    const raw = getSetting<string>(SAVED_CACHE_KEY, '');
+    if (!raw) return;
+    const obj = JSON.parse(raw) as Record<string, { fid: string; expires: number }>;
+    const now = Date.now();
+    for (const [k, v] of Object.entries(obj)) {
+      if (v && v.fid && v.expires > now) {
+        savedFileCache.set(k, { fid: v.fid, reused: true, expires: v.expires });
+      }
+    }
+  } catch {
+    // 缓存损坏则忽略，重新转存即可
+  }
+}
+function persistSavedCache() {
+  if (savedPersistTimer) return;
+  savedPersistTimer = setTimeout(() => {
+    savedPersistTimer = null;
+    try {
+      const obj: Record<string, { fid: string; expires: number }> = {};
+      const now = Date.now();
+      for (const [k, v] of savedFileCache) {
+        if (v.expires > now) obj[k] = { fid: v.fid, expires: v.expires };
+      }
+      setSetting(SAVED_CACHE_KEY, JSON.stringify(obj));
+    } catch {
+      // 写盘失败忽略
+    }
+  }, 3000);
+}
+let savedCacheLoaded = false;
+function ensureSavedCacheLoaded() {
+  if (savedCacheLoaded) return;
+  savedCacheLoaded = true;
+  loadSavedCache();
+}
+
 function pruneCache<T extends { expires: number }>(cache: Map<string, T>, limit: number) {
   const now = Date.now();
   for (const [key, value] of cache) {
@@ -774,7 +818,7 @@ export async function resolveQuarkFileDownload(options: {
   single?: boolean;
   /** TV 转码线路偏好的分辨率（如 'high' 1080p）；不传按最高画质。 */
   tvResolution?: string;
-}): Promise<{
+}, _retrySave = false): Promise<{
   proxyUrl: string;
   directUrl: string;
   altUrls?: string[];
@@ -785,6 +829,7 @@ export async function resolveQuarkFileDownload(options: {
   line: QuarkPlayLine;
   resolution?: string;
 }> {
+  ensureSavedCacheLoaded();
   const ref = parseQuarkShare(options.shareUrl, options.password);
   if (!ref) throw new Error('不是有效的夸克分享链接');
   if (!options.fid) throw new Error('缺少文件 ID');
@@ -798,39 +843,55 @@ export async function resolveQuarkFileDownload(options: {
   const cachedSaved = savedFileCache.get(savedKey);
   let saved = cachedSaved && cachedSaved.expires > Date.now() ? cachedSaved : null;
   if (!saved) {
-    const token = await getQuarkShareToken(ref.shareId, ref.password);
-    if (!token.ok || !token.stoken) throw new Error(token.message);
+    try {
+      const token = await getQuarkShareToken(ref.shareId, ref.password);
+      if (!token.ok || !token.stoken) throw new Error(token.message);
 
-    // share_fid_token 是一次性凭证：每次转存前都要用当前 stoken 重新获取，
-    // 不能复用解析列表时拿到的旧 token，否则会报“转存文件token校验异常”。
-    const shareFidToken = await findShareFileToken(
-      ref.shareId,
-      token.stoken,
-      options.fid,
-      cookie,
-    );
-    if (!shareFidToken) throw new Error('没有找到文件的分享凭证，请重新解析');
+      // share_fid_token 是一次性凭证：每次转存前都要用当前 stoken 重新获取，
+      // 不能复用解析列表时拿到的旧 token，否则会报“转存文件token校验异常”。
+      const shareFidToken = await findShareFileToken(
+        ref.shareId,
+        token.stoken,
+        options.fid,
+        cookie,
+      );
+      if (!shareFidToken) throw new Error('没有找到文件的分享凭证，请重新解析');
 
-    const folderFid = await ensureSaveFolder(cookie);
-    const result = await saveShareFile(
-      ref.shareId,
-      token.stoken,
-      {
+      const folderFid = await ensureSaveFolder(cookie);
+      const result = await saveShareFile(
+        ref.shareId,
+        token.stoken,
+        {
+          fid: options.fid,
+          name: options.name || options.fid,
+          size: Number(options.size || 0),
+          shareFidToken,
+        },
+        folderFid,
+        cookie,
+      );
+      saved = {
+        fid: result.fid,
+        reused: result.reused,
+        expires: Date.now() + SAVED_PERSIST_TTL_MS,
+      };
+      savedFileCache.set(savedKey, saved);
+      pruneCache(savedFileCache, 500);
+      persistSavedCache();
+    } catch (e) {
+      // 自建/自有分享无法转存，或分享目录层级太深找不到凭证：
+      // 文件本来就在本人网盘里，直接按原生 fid 取下载直链即可，无需转存。
+      const ownUrls = await getDownloadUrls(options.fid, cookie, 1).catch(() => [] as string[]);
+      if (!ownUrls || !ownUrls[0]) throw e;
+      saved = {
         fid: options.fid,
-        name: options.name || options.fid,
-        size: Number(options.size || 0),
-        shareFidToken,
-      },
-      folderFid,
-      cookie,
-    );
-    saved = {
-      fid: result.fid,
-      reused: result.reused,
-      expires: Date.now() + SAVED_FILE_TTL_MS,
-    };
-    savedFileCache.set(savedKey, saved);
-    pruneCache(savedFileCache, 500);
+        reused: true,
+        expires: Date.now() + SAVED_PERSIST_TTL_MS,
+      };
+      savedFileCache.set(savedKey, saved);
+      pruneCache(savedFileCache, 500);
+      persistSavedCache();
+    }
   }
   // 线路由播放端按需选择：
   // - transcode：TV 视频 CDN 的转码流，起播和拖动最快；
@@ -885,7 +946,18 @@ export async function resolveQuarkFileDownload(options: {
   // PC 直链多解析几条：不同 CDN 入口轮流分片，避开单 URL 的并发限制。
   const pcUrl = pcUrls[0] || '';
   const directUrl = pcUrl || tvUrl;
-  if (!directUrl) throw new Error('夸克没有返回播放直链');
+  if (!directUrl) {
+    // 持久化的 savedFid 可能因「我的夸克」被清理而失效：清掉缓存重转一次
+    if (!_retrySave && savedFileCache.has(savedKey)) {
+      savedFileCache.delete(savedKey);
+      for (const [pk, pv] of playUrlCache) {
+        if (pv.fid === saved.fid) playUrlCache.delete(pk);
+      }
+      persistSavedCache();
+      return resolveQuarkFileDownload(options, true);
+    }
+    throw new Error('夸克没有返回播放直链');
+  }
   const driver: 'tv' | 'pc' = pcUrl ? 'pc' : 'tv';
   // 按 CDN 入口去重：夸克常把多条 PC 直链给到同一台 CDN，全塞进 alts 会把
   // 独立的快线（如 TV 线）稀释掉，分片大多落到慢机。每个 host 只保留一条。
