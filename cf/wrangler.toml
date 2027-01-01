@@ -1,0 +1,7 @@
+name = "yingchao-cf"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+# 可选：外部 PanSou 实例。内置渠道移植完成后可不填。
+# [vars]
+# PANSOU_BASE_URL = "https://example.com"
